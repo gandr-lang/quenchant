@@ -34,7 +34,9 @@
 //! does not declare ([`allocation_free_region`]). `pool_only_threads`, opted
 //! into per consumer, refuses a thread or a pool started outside the
 //! consumer's work pool, unless the site states why it owns its thread
-//! ([`pool_only_threads`]).
+//! ([`pool_only_threads`]). `result_static_needs_a_home`, opted into per
+//! consumer, refuses a `static` that holds computed results, unless it names
+//! the store it fronts ([`result_static`]).
 //! `trait_object`, configured by the consumer class by class, refuses a trait
 //! object of a configured class, unless the site states why it keeps it
 //! ([`trait_object`]).
@@ -111,6 +113,7 @@ mod pool_only_threads;
 mod presenter_coverage;
 mod raw_pointer;
 mod repetition;
+mod result_static;
 mod retain_after_clone;
 mod reverse_after_build;
 mod rustdoc;
@@ -460,6 +463,7 @@ pub fn register_lints(
         reverse_after_build::REVERSE_AFTER_BUILD,
         retain_after_clone::RETAIN_AFTER_CLONE,
         pool_only_threads::POOL_ONLY_THREADS,
+        result_static::RESULT_STATIC_NEEDS_A_HOME,
         trait_object::TRAIT_OBJECT,
         std_container::STD_CONTAINER,
         embedded_source::EMBEDDED_SOURCE,
@@ -573,6 +577,7 @@ pub fn register_lints(
         ))
     }));
     lint_store.register_late_lint_pass(Box::new(|_| Box::new(pool_only_threads::PoolOnlyThreads)));
+    lint_store.register_late_lint_pass(Box::new(|_| Box::new(result_static::ResultStatic)));
     lint_store.register_late_lint_pass(Box::new(|tcx| {
         Box::new(embedded_source::EmbeddedSource::configured(tcx))
     }));
@@ -1624,6 +1629,25 @@ repeated_call_crates = ["repeated_body*", "site_*"]
         let mut flags = pool_threads_flags();
         flags.push("--test".to_owned());
         dylint_testing::ui::Test::src_base(env!("CARGO_CRATE_NAME"), "ui_pool_threads_test_target")
+            .rustc_flags(flags)
+            .run();
+    }
+
+    #[test]
+    fn ui_result_static()
+    {
+        let mut flags = fixture_extern_flags();
+        flags.extend(
+            [
+                "-Dunknown-lints",
+                "-Dresult_static_needs_a_home",
+                "-Aprimitive_signature",
+                "-Asingle_field_struct_needs_transparent_repr",
+                "-Aspecification_present",
+            ]
+            .map(str::to_owned),
+        );
+        dylint_testing::ui::Test::src_base(env!("CARGO_CRATE_NAME"), "ui_result_static")
             .rustc_flags(flags)
             .run();
     }
