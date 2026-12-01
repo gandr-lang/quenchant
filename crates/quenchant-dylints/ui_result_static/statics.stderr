@@ -1,0 +1,83 @@
+error: this static holds computed results across runs, outside the store
+  --> $DIR/statics.rs:37:8
+   |
+LL | static STRATA: OnceLock<BTreeMap<u32, String>> = OnceLock::new();
+   |        ^^^^^^
+   |
+   = help: keep the results in the store; the store, a cache over it or a read cache over files states the root it fronts with `#[expect(result_static_needs_a_home, reason = "fronts <store root>")]`
+   = note: requested on the command line with `-D result-static-needs-a-home`
+
+error: this static holds computed results across runs, outside the store
+  --> $DIR/statics.rs:39:8
+   |
+LL | static SHARED: OnceLock<Arc<BTreeMap<u32, String>>> = OnceLock::new();
+   |        ^^^^^^
+   |
+   = help: keep the results in the store; the store, a cache over it or a read cache over files states the root it fronts with `#[expect(result_static_needs_a_home, reason = "fronts <store root>")]`
+
+error: this static holds computed results across runs, outside the store
+  --> $DIR/statics.rs:41:8
+   |
+LL | static CATALOGUES: LazyLock<HashMap<u32, String>> = LazyLock::new(HashMap::new);
+   |        ^^^^^^^^^^
+   |
+   = help: keep the results in the store; the store, a cache over it or a read cache over files states the root it fronts with `#[expect(result_static_needs_a_home, reason = "fronts <store root>")]`
+
+error: this static holds computed results across runs, outside the store
+  --> $DIR/statics.rs:43:8
+   |
+LL | static CLOSURE_HEADS: Mutex<Vec<(u32, u32)>> = Mutex::new(Vec::new());
+   |        ^^^^^^^^^^^^^
+   |
+   = help: keep the results in the store; the store, a cache over it or a read cache over files states the root it fronts with `#[expect(result_static_needs_a_home, reason = "fronts <store root>")]`
+
+error: this static holds computed results across runs, outside the store
+  --> $DIR/statics.rs:45:8
+   |
+LL | static SEEN: RwLock<BTreeSet<u32>> = RwLock::new(BTreeSet::new());
+   |        ^^^^
+   |
+   = help: keep the results in the store; the store, a cache over it or a read cache over files states the root it fronts with `#[expect(result_static_needs_a_home, reason = "fronts <store root>")]`
+
+error: this static holds computed results across runs, outside the store
+  --> $DIR/statics.rs:47:8
+   |
+LL | static LOWERINGS: Mutex<Memo> = Mutex::new(Memo::empty());
+   |        ^^^^^^^^^
+   |
+   = help: keep the results in the store; the store, a cache over it or a read cache over files states the root it fronts with `#[expect(result_static_needs_a_home, reason = "fronts <store root>")]`
+
+error: this static holds computed results across runs, outside the store
+  --> $DIR/statics.rs:49:8
+   |
+LL | static SLOTS: [OnceLock<u32>; 4] = [const { OnceLock::new() }; 4];
+   |        ^^^^^
+   |
+   = help: keep the results in the store; the store, a cache over it or a read cache over files states the root it fronts with `#[expect(result_static_needs_a_home, reason = "fronts <store root>")]`
+
+error: a result-static exception must name the store it fronts: write `reason = "fronts <store root>"` on its `#[expect(result_static_needs_a_home, ..)]`
+  --> $DIR/statics.rs:69:8
+   |
+LL | static UNREASONED: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+   |        ^^^^^^^^^^
+
+error: a result-static exception must name the store it fronts: its reason starts with `fronts ` and the store root
+  --> $DIR/statics.rs:72:8
+   |
+LL | static ROOTLESS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+   |        ^^^^^^^^
+
+error: a result-static exception must be stated on the static: an `#[expect(result_static_needs_a_home, ..)]` on an enclosing module or crate excepts nothing inside it
+  --> $DIR/statics.rs:80:16
+   |
+LL |     pub static READINGS: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+   |                ^^^^^^^^
+
+error: a result static is admitted only by `#[expect(result_static_needs_a_home, reason = "fronts <store root>")]`; an `allow` names no store, nor fails when the static goes
+  --> $DIR/statics.rs:84:8
+   |
+LL | static ALLOWED: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+   |        ^^^^^^^
+
+error: aborting due to 11 previous errors
+
