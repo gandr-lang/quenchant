@@ -16,7 +16,7 @@
 //!
 //! # Items
 //!
-//! Eight lints refuse a shape whose cost is wrong for its receiver:
+//! Nine lints refuse a shape whose cost is wrong for its receiver:
 //!
 //! - [`linear_search_in_loop`]: a slice, `Vec` or `VecDeque` searched linearly
 //!   once per pass of a loop over a collection that outlives it;
@@ -24,6 +24,8 @@
 //!   once per pass of such a loop;
 //! - [`reverse_after_build`]: a vector reversed right after it is built from a
 //!   source that reads backward;
+//! - [`retain_after_clone`]: a collection cloned whole into a binding whose
+//!   first use is `retain`;
 //! - [`count_against_constant`]: an iterator counted to its end only to compare
 //!   the count with a constant;
 //! - [`collect_read_once`]: a vector collected from an iterator only to be read
@@ -37,12 +39,12 @@
 //!   change.
 //!
 //! Each lint is type-directed: the receiver's type decides whether the shape
-//! is a hazard, and the cheap receivers — arrays, sets and maps, exact-size
-//! iterators, `VecDeque`'s front — are excepted by type, never by name. Each
-//! takes only what Clippy misses and names the Clippy lint beside it. Each is
-//! `deny` by default: a consumer whose crate has sites `expect`s the lint on
-//! that crate's root with the count, and the sites are rewritten as their own
-//! work.
+//! is a hazard, and the cheap receivers — arrays, sets and maps for a search,
+//! exact-size iterators, `VecDeque`'s front — are excepted by type, never by
+//! name. Each takes only what Clippy misses and names the Clippy lint beside
+//! it. Each is `deny` by default: a consumer whose crate has sites `expect`s
+//! the lint on that crate's root with the count, and the sites are rewritten
+//! as their own work.
 //!
 //! The set is the census's: a candidate is linted where the workspaces that
 //! load this library have sites a cheaper shape would serve. `nth` repeated in
@@ -80,6 +82,7 @@
 //! [`linear_search_in_loop`]: crate::linear_search::LINEAR_SEARCH_IN_LOOP
 //! [`front_shift_in_loop`]: crate::front_shift::FRONT_SHIFT_IN_LOOP
 //! [`reverse_after_build`]: crate::reverse_after_build::REVERSE_AFTER_BUILD
+//! [`retain_after_clone`]: crate::retain_after_clone::RETAIN_AFTER_CLONE
 //! [`count_against_constant`]: crate::count_comparison::COUNT_AGAINST_CONSTANT
 //! [`collect_read_once`]: crate::collect_read_once::COLLECT_READ_ONCE
 //! [`bucket_per_key`]: crate::bucket_per_key::BUCKET_PER_KEY

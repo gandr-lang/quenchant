@@ -26,7 +26,7 @@
 //! other half.
 //!
 //! The `rustdoc_shape` group holds module documentation to a shape
-//! ([`doc_shape`]). Eight `deny` lints refuse a standard-library operation
+//! ([`doc_shape`]). Nine `deny` lints refuse a standard-library operation
 //! whose cost is wrong for its receiver's type ([`cost_shape`]), and
 //! `allocation_free_region` refuses an allocation reachable from a function
 //! whose `# Cost` section marks it allocation-free in steady state. In a
@@ -111,6 +111,7 @@ mod pool_only_threads;
 mod presenter_coverage;
 mod raw_pointer;
 mod repetition;
+mod retain_after_clone;
 mod reverse_after_build;
 mod rustdoc;
 mod safety;
@@ -457,6 +458,7 @@ pub fn register_lints(
         front_shift::FRONT_SHIFT_IN_LOOP,
         linear_search::LINEAR_SEARCH_IN_LOOP,
         reverse_after_build::REVERSE_AFTER_BUILD,
+        retain_after_clone::RETAIN_AFTER_CLONE,
         pool_only_threads::POOL_ONLY_THREADS,
         trait_object::TRAIT_OBJECT,
         std_container::STD_CONTAINER,
@@ -560,6 +562,10 @@ pub fn register_lints(
     let searched = cost_machinery.clone();
     lint_store.register_late_lint_pass(Box::new(move |_| {
         Box::new(linear_search::LinearSearchInLoop::new(searched.clone()))
+    }));
+    let retained = cost_machinery.clone();
+    lint_store.register_late_lint_pass(Box::new(move |_| {
+        Box::new(retain_after_clone::RetainAfterClone::new(retained.clone()))
     }));
     lint_store.register_late_lint_pass(Box::new(move |_| {
         Box::new(reverse_after_build::ReverseAfterBuild::new(
@@ -1559,6 +1565,7 @@ repeated_call_crates = ["repeated_body*", "site_*"]
                 "-Dcount_against_constant",
                 "-Dfront_shift_in_loop",
                 "-Dlinear_search_in_loop",
+                "-Dretain_after_clone",
                 "-Dreverse_after_build",
                 "-Aprimitive_signature",
                 "-Asingle_field_struct_needs_transparent_repr",
