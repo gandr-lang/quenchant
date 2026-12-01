@@ -57,6 +57,59 @@ fn named(
     named
 }
 
+// Accepted: each pass extends its copy of the outer map, so no two passes
+// keep equal copies.
+fn extended(
+    outer: &SiteMap,
+    rounds: u64,
+) -> Vec<SiteMap>
+{
+    let mut found = Vec::new();
+    for round in 0 .. rounds {
+        let mut copy = outer.clone();
+        if let Some(first) = copy.images.first_mut() {
+            *first = round;
+        }
+        found.push(copy);
+    }
+    found
+}
+
+// Accepted: a field of `std::process::Output` and a parameter of
+// `String::from_utf8` own a `Vec<u8>`, so a shared value cannot stand in
+// either place.
+fn foreign_owned(
+    bytes: &Vec<u8>,
+    rounds: u32,
+) -> (Vec<std::process::Output>, Vec<String>)
+{
+    let mut outputs = Vec::new();
+    let mut texts = Vec::new();
+    for _ in 0 .. rounds {
+        outputs.push(std::process::Output {
+            status: std::process::ExitStatus::default(),
+            stdout: bytes.clone(),
+            stderr: Vec::new(),
+        });
+        texts.push(String::from_utf8(bytes.clone()).unwrap_or_default());
+    }
+    (outputs, texts)
+}
+
+// Refused: `Vec::push` takes its element by a type parameter, so an `Rc` of
+// the map could stand in each place.
+fn pushed(
+    outer: &SiteMap,
+    rounds: u32,
+) -> Vec<SiteMap>
+{
+    let mut found = Vec::new();
+    for _ in 0 .. rounds {
+        found.push(outer.clone());
+    }
+    found
+}
+
 fn main()
 {
 }
