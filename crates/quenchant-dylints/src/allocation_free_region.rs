@@ -31,6 +31,8 @@
 //! - A body the build cannot read is read by its signature. A returned `Result`
 //!   or `Maybe` is read by its variants: heap that only its `Err` or `Absent`
 //!   arm holds is the error path's, and the call reaches no allocation by it.
+//! - A constructor of a struct or a variant allocates nothing, also where the
+//!   build holds no body for it: it moves its arguments into the value.
 //! - Destructors are not followed: dropping a value that owns heap memory
 //!   frees, and a region that drops one still holds the clause.
 //! - "Steady state" is the author's claim: a push into a vector reserved
@@ -1436,22 +1438,27 @@ enum Allocation
 /// # Specification
 /// - ensures: `Free` for a callee returning `!`, a callee resolving to a `core`
 ///   item instantiated with no types (a generic one is read, since its type
-///   arguments may bring closures and implementations that allocate), an
-///   intrinsic or a drop shim; `Allocates(Allocator)` for the allocator's entry
-///   points; `Allocates(Dynamic)` for a call through a function pointer or a
-///   trait object whose declaration is unmarked; `Allocates(Parameter)` for a
-///   trait method that resolves to no instance and whose declaration is
-///   unmarked; `Free` for an unresolved trait method whose declaration is
-///   marked; `Body` for a resolved instance whose MIR is available;
-///   `Allocates(Signature)` or `Free` by [`signature_allocates`] otherwise.
+///   arguments may bring closures and implementations that allocate), a
+///   constructor of a struct or a variant (its body moves its arguments into
+///   the value, so it owns no heap that it did not take), an intrinsic or a
+///   drop shim; `Allocates(Allocator)` for the allocator's entry points;
+///   `Allocates(Dynamic)` for a call through a function pointer or a trait
+///   object whose declaration is unmarked; `Allocates(Parameter)` for a trait
+///   method that resolves to no instance and whose declaration is unmarked;
+///   `Free` for an unresolved trait method whose declaration is marked; `Body`
+///   for a resolved instance whose MIR is available; `Allocates(Signature)` or
+///   `Free` by [`signature_allocates`] otherwise.
 /// - panics: none.
 /// - executable: none — the outcome is the compiler's resolution.
 ///
 /// # Adequacy
 /// - hypothesis: L3 — the fixtures refuse a push, a call through `dyn`, an
 ///   unmarked trait method of a type parameter, and accept a marked trait
-///   method of a type parameter, a panic path and `core` calls.
+///   method of a type parameter, a panic path, `core` calls, a variant of a
+///   generic enum of another crate handed to `map_or`, and the `Err` that the
+///   adapters of a chained iterator build.
 /// - witness: `tests::ui_cost_shape`
+/// - witness: `tests::ui_allocation_default`
 fn classify_call<'tcx>(
     tcx: TyCtxt<'tcx>,
     typing_env: TypingEnv<'tcx>,
@@ -1494,6 +1501,7 @@ fn classify_call<'tcx>(
         {
             Call::Free
         },
+        InstanceKind::Item(item) if matches!(tcx.def_kind(item), DefKind::Ctor(..)) => Call::Free,
         InstanceKind::Item(item) if tcx.is_mir_available(item) => Call::Body(instance),
         InstanceKind::Item(item) => signature_allocates(tcx, typing_env, item),
         InstanceKind::Shim(
