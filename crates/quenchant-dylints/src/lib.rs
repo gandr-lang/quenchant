@@ -1804,6 +1804,29 @@ allocation_count_directory = 7
         .run();
     }
 
+    #[test]
+    fn ui_allocation_default_specified()
+    {
+        let mut flags = fixture_extern_flags();
+        flags.extend(
+            [
+                "-Dunknown-lints",
+                "-Aprimitive_signature",
+                "-Asingle_field_struct_needs_transparent_repr",
+                "-Aerased_error_signature",
+                "-Aspecification_present",
+            ]
+            .map(str::to_owned),
+        );
+        dylint_testing::ui::Test::src_base(
+            env!("CARGO_CRATE_NAME"),
+            "ui_allocation_default_specified",
+        )
+        .rustc_flags(flags)
+        .dylint_toml(ALLOCATION_DEFAULT)
+        .run();
+    }
+
     /// The followed fixture crate, by its whole name; the other crate of the
     /// directory is not named.
     const REPEATED_CALL: &str = r#"
