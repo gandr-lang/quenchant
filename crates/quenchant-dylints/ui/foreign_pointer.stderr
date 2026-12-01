@@ -1,0 +1,16 @@
+error: signature exposes a Rust primitive before a semantic wrapper boundary
+  --> $DIR/foreign_pointer.rs:21:23
+   |
+LL | fn called(_data: *mut u8)
+   |                       ^^
+   |
+   = note: `#[deny(primitive_signature)]` on by default
+
+error: signature exposes a Rust primitive before a semantic wrapper boundary
+  --> $DIR/foreign_pointer.rs:27:21
+   |
+LL | fn held(_data: *mut u8)
+   |                     ^^
+
+error: aborting due to 2 previous errors
+

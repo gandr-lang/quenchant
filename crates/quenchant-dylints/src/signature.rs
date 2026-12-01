@@ -62,7 +62,13 @@ quenchant_shape::reason_enum! {
     }
 }
 
+use core::ops::ControlFlow;
+use std::collections::HashSet;
+
 use clippy_utils::diagnostics::span_lint;
+use clippy_utils::visitors::for_each_expr_without_closures;
+use rustc_hir::Expr;
+use rustc_hir::ExprKind;
 use rustc_hir::FnDecl;
 use rustc_hir::FnRetTy;
 use rustc_hir::GenericArg;
@@ -76,6 +82,7 @@ use rustc_hir::Ty;
 use rustc_hir::TyKind;
 use rustc_hir::def::DefKind;
 use rustc_hir::def::Res;
+use rustc_hir::def_id::LocalDefId;
 use rustc_lint::LateContext;
 use rustc_middle::ty as rustc_ty;
 use rustc_span::Span;
@@ -745,3 +752,120 @@ fn emit_primitive(
         "signature exposes a Rust primitive before a semantic wrapper boundary",
     );
 }
+
+/// The local functions whose signature a function pointer of another crate
+/// fixes.
+///
+/// # Specification
+/// trivial.
+#[repr(transparent)]
+#[derive(Debug, Default)]
+pub struct ForeignPointers(HashSet<LocalDefId>);
+
+impl ForeignPointers
+{
+    /// Each local function that a call of a function, a method or a
+    /// constructor of another crate takes where its declaration states a
+    /// function pointer: `SigHandler::Handler(on_signal)` fixes the signature
+    /// of `on_signal`, as the trait fixes the signature of an implementation
+    /// of a foreign trait. A parameter of a generic type, as the field of
+    /// `Some`, fixes nothing.
+    ///
+    /// # Specification
+    /// - ensures: holds a local function exactly when some body of the crate
+    ///   passes its path as an argument of a call whose callee is defined in
+    ///   another crate, and the callee's declaration states a function pointer
+    ///   at that argument.
+    /// - panics: none.
+    /// - executable: none — a predicate could only walk each body again.
+    ///
+    /// # Cost
+    /// - allocation: one entry for each such function, setup
+    ///
+    /// # Adequacy
+    /// - hypothesis: L3 — two functions that a foreign intrinsic takes as
+    ///   pointers are accepted; a function called directly and one that `Some`
+    ///   takes as a pointer are refused.
+    /// - witness: `tests::ui`
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "`ExprKind` is rustc's, its variants moving with the pinned nightly; only a call \
+                  and a method call hand a function to a declaration"
+    )]
+    pub fn collect(cx: &LateContext<'_>) -> Self
+    {
+        let mut fixed = HashSet::new();
+        for owner in cx.tcx.hir_body_owners() {
+            let body = cx.tcx.hir_body_owned_by(owner);
+            let results = cx.tcx.typeck(owner);
+            let _done: Option<()> =
+                for_each_expr_without_closures(body.value, |expr: &Expr<'_>| {
+                    let (callee, receivers, arguments) = match expr.kind {
+                        ExprKind::Call(callee, arguments) => match callee.kind {
+                            ExprKind::Path(ref path) => (
+                                results.qpath_res(path, callee.hir_id).opt_def_id(),
+                                0_usize,
+                                arguments,
+                            ),
+                            _ => (None, 0_usize, arguments),
+                        },
+                        ExprKind::MethodCall(_, _, arguments, _) => (
+                            results.type_dependent_def_id(expr.hir_id),
+                            1_usize,
+                            arguments,
+                        ),
+                        _ => (None, 0_usize, &[][..]),
+                    };
+                    let Some(callee) = callee.filter(|&callee| {
+                        !callee.is_local()
+                            && matches!(
+                                cx.tcx.def_kind(callee),
+                                DefKind::Fn | DefKind::AssocFn | DefKind::Ctor(..)
+                            )
+                    })
+                    else {
+                        return ControlFlow::<()>::Continue(());
+                    };
+                    let declared = cx
+                        .tcx
+                        .fn_sig(callee)
+                        .instantiate_identity()
+                        .skip_norm_wip()
+                        .skip_binder();
+                    for (position, argument) in arguments.iter().enumerate() {
+                        if let ExprKind::Path(ref path) = argument.kind
+                            && let Res::Def(DefKind::Fn | DefKind::AssocFn, function) =
+                                results.qpath_res(path, argument.hir_id)
+                            && let Some(local) = function.as_local()
+                            && declared
+                                .inputs()
+                                .get(position.saturating_add(receivers))
+                                .is_some_and(|input| matches!(input.kind(), rustc_ty::FnPtr(..)))
+                        {
+                            let _fresh = fixed.insert(local);
+                        }
+                    }
+                    ControlFlow::<()>::Continue(())
+                });
+        }
+        Self(fixed)
+    }
+
+    /// Whether a function pointer of another crate fixes the signature of
+    /// `function`.
+    ///
+    /// # Specification
+    /// trivial.
+    pub fn fixes(
+        &self,
+        function: LocalDefId,
+    ) -> ForeignFixed
+    {
+        ForeignFixed(self.0.contains(&function))
+    }
+}
+
+/// Whether a function pointer of another crate fixes a signature.
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ForeignFixed(pub bool);

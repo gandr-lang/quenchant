@@ -661,6 +661,9 @@ struct WorkflowBoundaries
     adts: HashMap<LocalDefId, AdtNode>,
     /// Justified external ownership boundaries constrain generic traversal.
     allow_list: NonOwningAllowList,
+    /// The local functions whose signature a function pointer of another
+    /// crate fixes, collected at crate start.
+    foreign_pointers: signature::ForeignPointers,
 }
 
 impl WorkflowBoundaries
@@ -677,12 +680,26 @@ impl WorkflowBoundaries
             edges: HashMap::new(),
             adts: HashMap::new(),
             allow_list,
+            foreign_pointers: signature::ForeignPointers::default(),
         }
     }
 }
 
 impl<'tcx> LateLintPass<'tcx> for WorkflowBoundaries
 {
+    /// Collect the functions whose signature a foreign pointer fixes, before
+    /// any function is read.
+    ///
+    /// # Specification
+    /// trivial.
+    fn check_crate(
+        &mut self,
+        cx: &LateContext<'tcx>,
+    )
+    {
+        self.foreign_pointers = signature::ForeignPointers::collect(cx);
+    }
+
     /// Layout checks and whole-crate type collection share the authored item
     /// boundary.
     ///
@@ -742,9 +759,10 @@ impl<'tcx> LateLintPass<'tcx> for WorkflowBoundaries
     ///
     /// # Specification
     /// - ensures: checks the declaration unless the function implements a
-    ///   non-local trait or its name is not the workspace's own, and records
-    ///   the function's node and outgoing call edges for the recursion search
-    ///   at crate end; a closure is neither checked nor recorded.
+    ///   non-local trait, a function pointer of another crate fixes its
+    ///   signature, or its name is not the workspace's own, and records the
+    ///   function's node and outgoing call edges for the recursion search at
+    ///   crate end; a closure is neither checked nor recorded.
     /// - panics: none.
     ///
     /// # Adequacy
@@ -768,7 +786,10 @@ impl<'tcx> LateLintPass<'tcx> for WorkflowBoundaries
             return;
         }
 
-        if !implements_non_local_trait(cx, def_id).0 && name_authored(cx, def_id).0 {
+        if !implements_non_local_trait(cx, def_id).0
+            && !self.foreign_pointers.fixes(def_id).0
+            && name_authored(cx, def_id).0
+        {
             let semantic_sig = cx
                 .tcx
                 .fn_sig(def_id)
