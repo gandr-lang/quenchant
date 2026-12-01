@@ -927,7 +927,7 @@ fn predicate(
 #[cfg(test)]
 mod tests
 {
-    use std::path::Path;
+    use std::path::PathBuf;
     use std::process::Command;
 
     use anodized::spec;
@@ -953,9 +953,27 @@ mod tests
     /// Child mode selects the real adapter entry point inside the test harness.
     const CHILD: &str = "VERUS_DERIVE_WITNESS_CHILD";
 
-    /// Controlled external-program fixtures live beneath this test-output
-    /// directory.
-    const STUBS: &str = "target/verus-stubs";
+    /// The directory of the controlled external-program fixtures.
+    ///
+    /// # Specification
+    /// - ensures: the directory `verus-stubs` beside the running test
+    ///   executable, inside the target directory of the build, so no run writes
+    ///   into the package's own directory, where the bans of `cargo deny` scan
+    ///   for executables.
+    /// - panics: when the platform cannot name the running executable.
+    ///
+    /// # Adequacy
+    /// - hypothesis: L1 — the witness refuses a directory inside the package's
+    ///   own directory, which a path relative to the working directory of a
+    ///   test gives.
+    /// - witness: `tests::the_stubs_live_outside_the_package`
+    #[spec(ensures: |output| output.file_name() == Some("verus-stubs".as_ref()))]
+    fn stubs() -> PathBuf
+    {
+        std::env::current_exe()
+            .unwrap()
+            .with_file_name("verus-stubs")
+    }
 
     /// An always-accepting fixture tests report assembly, not the truth of the
     /// generated units.
@@ -1577,8 +1595,8 @@ mod tests
     #[test]
     fn a_verifier_answer_is_reported_verbatim()
     {
-        let directory = Path::new(STUBS);
-        std::fs::create_dir_all(directory).unwrap();
+        let directory = stubs();
+        std::fs::create_dir_all(&directory).unwrap();
         let unit = directory.join("verdict-unit.rs");
         let name = syn::Ident::new("probe", Span::call_site());
         for (stub, script, answer) in [
@@ -1620,15 +1638,28 @@ mod tests
     {
         let name = syn::Ident::new("probe", Span::call_site());
         let refusal = verdict(
-            &Path::new(STUBS).join("absent-verifier"),
+            &stubs().join("absent-verifier"),
             &name,
-            &Path::new(STUBS).join("verdict-unit.rs"),
+            &stubs().join("verdict-unit.rs"),
         )
         .unwrap_err();
         assert_eq!(
             refusal.to_string(),
             "operation failed: No such file or directory (os error 2)",
             "a verifier that cannot be launched carries the system's own report"
+        );
+    }
+
+    /// The fixtures of an external program stay out of the package's own
+    /// directory, where the bans of `cargo deny` scan for executables.
+    #[test]
+    fn the_stubs_live_outside_the_package()
+    {
+        let directory = std::path::absolute(stubs()).unwrap();
+        assert!(
+            !directory.starts_with(env!("CARGO_MANIFEST_DIR")),
+            "the stubs live in the target directory of the build, not in the package: {}",
+            directory.display()
         );
     }
 
@@ -1667,8 +1698,8 @@ mod tests
             main().unwrap();
             return;
         }
-        let directory = Path::new(STUBS);
-        std::fs::create_dir_all(directory).unwrap();
+        let directory = stubs();
+        std::fs::create_dir_all(&directory).unwrap();
         let verifier = directory.join("accepting-report");
         std::fs::write(&verifier, "#!/bin/sh\nexit 0\n").unwrap();
         assert!(
