@@ -38,13 +38,13 @@ LL | fn unreasoned() -> Result<(), Box<dyn Error>>
    |                                   ^^^^^^^^^
 
 error: a trait-object exception must be stated where the trait object stands: an `#[expect(trait_object, ..)]` on an enclosing module, implementation or crate excepts nothing inside it
-  --> $DIR/objects.rs:68:38
+  --> $DIR/objects.rs:69:38
    |
 LL |     pub fn boxed() -> Result<(), Box<dyn std::error::Error>>
    |                                      ^^^^^^^^^^^^^^^^^^^^^
 
 error: a trait object of a configured class is admitted only by `#[expect(trait_object, reason = "...")]`; an `allow` does not say why the site keeps it, nor fail when it goes
-  --> $DIR/objects.rs:75:32
+  --> $DIR/objects.rs:76:32
    |
 LL | fn allowed() -> Result<(), Box<dyn Error>>
    |                                ^^^^^^^^^
