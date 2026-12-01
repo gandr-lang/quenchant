@@ -22,6 +22,8 @@
 use anodized::spec;
 use quenchant_shape::shape::Maybe;
 use rustc_hir::AmbigArg;
+use rustc_hir::ImplItemKind;
+use rustc_hir::OwnerNode;
 use rustc_hir::Ty;
 use rustc_hir::TyKind;
 use rustc_hir::def_id::DefId;
@@ -37,7 +39,9 @@ use crate::answer_totality::names_local_crate;
 use crate::answer_totality::report_defects;
 use crate::answer_totality::report_refusing;
 use crate::answer_totality::resolve;
+use crate::implements_non_local_trait;
 use crate::semantic::DiagnosticText;
+use crate::semantic::NonLocalTraitImpl;
 use crate::semantic::TypePath;
 
 declare_lint! {
@@ -298,20 +302,23 @@ impl<'tcx> LateLintPass<'tcx> for TraitObject
     /// Refuse a trait object of a configured class, in a test as in a library.
     ///
     /// # Specification
-    /// - ensures: reports `ty` exactly when [`TraitObject::refused`] names it
-    ///   and `ty` sits in no external macro's expansion, whether `ty` is under
-    ///   `#[cfg(test)]`, in a test target or in neither; an exception the site
-    ///   does not state properly is refused at the crate root
-    ///   ([`report_refusing`]).
+    /// - ensures: reports `ty` exactly when [`TraitObject::refused`] names it,
+    ///   `ty` sits in no external macro's expansion, and `ty` is no part of the
+    ///   signature of a method that implements a trait of another crate
+    ///   ([`fixed_by_foreign_trait`]); whether `ty` is under `#[cfg(test)]`, in
+    ///   a test target or in neither; an exception the site does not state
+    ///   properly is refused at the crate root ([`report_refusing`]).
     /// - panics: none.
     /// - executable: none — rustc owns resolution and diagnostic emission.
     ///
     /// # Adequacy
     /// - hypothesis: L3 — the fixtures refuse each object of a configured
     ///   class, accept a reasoned expectation, and refuse an unreasoned
-    ///   expectation, an inherited one and an `allow`; in a test target, a
-    ///   reasoned expectation is fulfilled, and an unstated object is refused
-    ///   in a library item, in a test function and under `#[cfg(test)]`.
+    ///   expectation, an inherited one and an `allow`; they accept the
+    ///   signature of `Error::source` in an implementation and refuse a trait
+    ///   object in its body; in a test target, a reasoned expectation is
+    ///   fulfilled, and an unstated object is refused in a library item, in a
+    ///   test function and under `#[cfg(test)]`.
     /// - witness: `tests::ui_trait_object`
     /// - witness: `tests::ui_trait_object_test_target`
     fn check_ty(
@@ -325,7 +332,7 @@ impl<'tcx> LateLintPass<'tcx> for TraitObject
         else {
             return;
         };
-        if ty.span.in_external_macro(cx.tcx.sess.source_map()) {
+        if ty.span.in_external_macro(cx.tcx.sess.source_map()) || fixed_by_foreign_trait(cx, ty).0 {
             return;
         }
         report_refusing(
@@ -338,4 +345,46 @@ impl<'tcx> LateLintPass<'tcx> for TraitObject
             &REFUSALS,
         );
     }
+}
+
+/// Whether a type is part of a signature that a trait of another crate fixes.
+///
+/// The implementation of such a method cannot change its signature, so a
+/// trait object there is the trait's, not the site's. An attribute macro such
+/// as `spec` can copy the signature's return type into the body; the copy
+/// keeps the signature's span, so the rule reads the span, not the place of
+/// the type in the tree.
+///
+/// # Specification
+/// - ensures: answers affirmatively exactly when the item that holds `ty` is a
+///   method of an implementation, the method implements a trait of another
+///   crate ([`implements_non_local_trait`]), and the method's signature spans
+///   `ty`. A type written in the method's body lies outside its signature, so
+///   it answers negatively.
+/// - panics: none.
+/// - executable: none — the outcome is rustc's HIR and its spans.
+///
+/// # Adequacy
+/// - hypothesis: L3 — the fixtures' `Error::source` implementations are
+///   accepted in their signatures, with and without `spec`, and refused in a
+///   body; a free function of the same signature is refused, with and without
+///   `spec`.
+/// - witness: `tests::ui_trait_object`
+/// - witness: `tests::ui_trait_object_specified`
+fn fixed_by_foreign_trait(
+    cx: &LateContext<'_>,
+    ty: &Ty<'_>,
+) -> NonLocalTraitImpl
+{
+    let OwnerNode::ImplItem(item) = cx.tcx.hir_owner_node(cx.tcx.hir_get_parent_item(ty.hir_id))
+    else {
+        return NonLocalTraitImpl(false);
+    };
+    let ImplItemKind::Fn(signature, _) = item.kind
+    else {
+        return NonLocalTraitImpl(false);
+    };
+    NonLocalTraitImpl(
+        signature.span.contains(ty.span) && implements_non_local_trait(cx, item.owner_id.def_id).0,
+    )
 }

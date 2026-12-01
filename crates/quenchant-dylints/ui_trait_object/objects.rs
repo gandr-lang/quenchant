@@ -78,6 +78,32 @@ fn allowed() -> Result<(), Box<dyn Error>>
     Ok(())
 }
 
+// The signature of a method of a trait of another crate: the trait fixes it,
+// so it is accepted. A trait object written in its body is refused.
+
+#[derive(Debug)]
+struct Wrapped(std::fmt::Error);
+
+impl Display for Wrapped
+{
+    fn fmt(
+        &self,
+        formatter: &mut std::fmt::Formatter<'_>,
+    ) -> std::fmt::Result
+    {
+        self.0.fmt(formatter)
+    }
+}
+
+impl Error for Wrapped
+{
+    fn source(&self) -> Option<&(dyn Error + 'static)>
+    {
+        let held: &dyn Error = &self.0;
+        Some(held)
+    }
+}
+
 fn main()
 {
     drop(boxed());
@@ -90,4 +116,5 @@ fn main()
     drop(unreasoned());
     drop(inherited::boxed());
     drop(allowed());
+    let _wrapped = Wrapped(std::fmt::Error).source().is_some();
 }

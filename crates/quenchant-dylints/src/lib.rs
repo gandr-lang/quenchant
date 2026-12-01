@@ -1022,7 +1022,8 @@ fn has_transparent_repr(
 /// # Specification
 /// - ensures: answers affirmatively exactly when the function implements a
 ///   trait whose definition is outside this crate.
-/// - provides: the one signature exception the primitive rule admits.
+/// - provides: the one signature exception that the primitive rule and the
+///   trait-object rule admit.
 /// - panics: none.
 ///
 /// # Adequacy
@@ -1030,7 +1031,7 @@ fn has_transparent_repr(
 ///   through their observable diagnostics.
 /// - witness: `tests::ui`
 #[spec(ensures: |output| output.0 == trait_ref_of_method(cx, OwnerId { def_id }).and_then(|reference| reference.trait_def_id()).is_some_and(|id| !id.is_local()))]
-fn implements_non_local_trait(
+pub(crate) fn implements_non_local_trait(
     cx: &LateContext<'_>,
     def_id: LocalDefId,
 ) -> NonLocalTraitImpl
@@ -1675,6 +1676,21 @@ trait_object_classes = [1, "", "refused::Missing", "refused::Shape"]
     {
         dylint_testing::ui::Test::src_base(env!("CARGO_CRATE_NAME"), "ui_trait_object")
             .rustc_flags(trait_object_flags())
+            .dylint_toml(OBJECT_CLASSES)
+            .run();
+    }
+
+    #[test]
+    fn ui_trait_object_specified()
+    {
+        let mut flags = fixture_extern_flags();
+        flags.extend(
+            trait_object_flags()
+                .into_iter()
+                .filter(|flag| !flag.starts_with("--edition")),
+        );
+        dylint_testing::ui::Test::src_base(env!("CARGO_CRATE_NAME"), "ui_trait_object_specified")
+            .rustc_flags(flags)
             .dylint_toml(OBJECT_CLASSES)
             .run();
     }

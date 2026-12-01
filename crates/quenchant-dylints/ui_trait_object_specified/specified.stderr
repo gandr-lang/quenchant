@@ -1,0 +1,11 @@
+error: `dyn std::error::Error` is a trait object of a configured class
+  --> $DIR/specified.rs:36:42
+   |
+LL | fn source(wrapped: &Wrapped) -> Option<&(dyn Error + 'static)>
+   |                                          ^^^^^^^^^^^^^^^^^^^
+   |
+   = help: name the implementers: a closed enum where the set is known, a generic parameter where the callers are few; a site that keeps its trait object states why with `#[expect(trait_object, reason = "...")]`
+   = note: `#[deny(trait_object)]` on by default
+
+error: aborting due to 1 previous error
+
