@@ -1,3 +1,13 @@
+# Each UI test is a process of its own, and each runs `cargo build` of this
+# library before it loads it. A build that finds the library fresh still
+# removes and links the plain artifact in `target/debug` again, so a test that
+# reads that file while another test builds finds no file. With this variable,
+# `dylint-link` copies the library to its suffixed name when it links it, and
+# `dylint_testing` loads the suffixed copy and never reads the plain artifact.
+# Only a link writes the copy, and a fresh build does not link.
+[env]
+DYLINT_LINK_ENABLE_COPY_LIBRARY = "1"
+
 # Cargo discovers configuration from the build's working directory upward, so
 # this file applies ONLY to builds invoked from this directory — workspace-root
 # builds never see it. That is exactly the split the gate crate needs:
