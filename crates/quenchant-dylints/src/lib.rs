@@ -1681,6 +1681,21 @@ trait_object_classes = [1, "", "refused::Missing", "refused::Shape"]
     }
 
     #[test]
+    fn ui_trait_object_specified()
+    {
+        let mut flags = fixture_extern_flags();
+        flags.extend(
+            trait_object_flags()
+                .into_iter()
+                .filter(|flag| !flag.starts_with("--edition")),
+        );
+        dylint_testing::ui::Test::src_base(env!("CARGO_CRATE_NAME"), "ui_trait_object_specified")
+            .rustc_flags(flags)
+            .dylint_toml(OBJECT_CLASSES)
+            .run();
+    }
+
+    #[test]
     fn ui_trait_object_every()
     {
         dylint_testing::ui::Test::src_base(env!("CARGO_CRATE_NAME"), "ui_trait_object_every")

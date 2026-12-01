@@ -22,9 +22,8 @@
 use anodized::spec;
 use quenchant_shape::shape::Maybe;
 use rustc_hir::AmbigArg;
-use rustc_hir::HirId;
 use rustc_hir::ImplItemKind;
-use rustc_hir::Node;
+use rustc_hir::OwnerNode;
 use rustc_hir::Ty;
 use rustc_hir::TyKind;
 use rustc_hir::def_id::DefId;
@@ -333,9 +332,7 @@ impl<'tcx> LateLintPass<'tcx> for TraitObject
         else {
             return;
         };
-        if ty.span.in_external_macro(cx.tcx.sess.source_map())
-            || fixed_by_foreign_trait(cx, ty.hir_id).0
-        {
+        if ty.span.in_external_macro(cx.tcx.sess.source_map()) || fixed_by_foreign_trait(cx, ty).0 {
             return;
         }
         report_refusing(
@@ -353,46 +350,41 @@ impl<'tcx> LateLintPass<'tcx> for TraitObject
 /// Whether a type is part of a signature that a trait of another crate fixes.
 ///
 /// The implementation of such a method cannot change its signature, so a
-/// trait object there is the trait's, not the site's.
+/// trait object there is the trait's, not the site's. An attribute macro such
+/// as `spec` can copy the signature's return type into the body; the copy
+/// keeps the signature's span, so the rule reads the span, not the place of
+/// the type in the tree.
 ///
 /// # Specification
-/// - ensures: answers affirmatively exactly when the first ancestor of `hir_id`
-///   that is no type, path segment, associated item constraint, trait reference
-///   or generic parameter is a method of an implementation, and that method
-///   implements a trait of another crate ([`implements_non_local_trait`]). A
-///   type in the method's body has a statement, an expression or a local
-///   between it and the method, so it answers negatively.
+/// - ensures: answers affirmatively exactly when the item that holds `ty` is a
+///   method of an implementation, the method implements a trait of another
+///   crate ([`implements_non_local_trait`]), and the method's signature spans
+///   `ty`. A type written in the method's body lies outside its signature, so
+///   it answers negatively.
 /// - panics: none.
-/// - executable: none — the outcome is rustc's HIR ancestry.
+/// - executable: none — the outcome is rustc's HIR and its spans.
 ///
 /// # Adequacy
-/// - hypothesis: L3 — the fixture's `Error::source` implementation is accepted
-///   in its signature and refused in its body; a free function of the same
-///   signature is refused.
+/// - hypothesis: L3 — the fixtures' `Error::source` implementations are
+///   accepted in their signatures, with and without `spec`, and refused in a
+///   body; a free function of the same signature is refused, with and without
+///   `spec`.
 /// - witness: `tests::ui_trait_object`
+/// - witness: `tests::ui_trait_object_specified`
 fn fixed_by_foreign_trait(
     cx: &LateContext<'_>,
-    hir_id: HirId,
+    ty: &Ty<'_>,
 ) -> NonLocalTraitImpl
 {
-    let owner = cx
-        .tcx
-        .hir_parent_iter(hir_id)
-        .map(|(_, node)| node)
-        .find(|node| {
-            !matches!(
-                *node,
-                Node::Ty(_)
-                    | Node::PathSegment(_)
-                    | Node::AssocItemConstraint(_)
-                    | Node::TraitRef(_)
-                    | Node::GenericParam(_)
-            )
-        });
-    NonLocalTraitImpl(matches!(
-        owner,
-        Some(Node::ImplItem(item))
-            if matches!(item.kind, ImplItemKind::Fn(..))
-                && implements_non_local_trait(cx, item.owner_id.def_id).0
-    ))
+    let OwnerNode::ImplItem(item) = cx.tcx.hir_owner_node(cx.tcx.hir_get_parent_item(ty.hir_id))
+    else {
+        return NonLocalTraitImpl(false);
+    };
+    let ImplItemKind::Fn(signature, _) = item.kind
+    else {
+        return NonLocalTraitImpl(false);
+    };
+    NonLocalTraitImpl(
+        signature.span.contains(ty.span) && implements_non_local_trait(cx, item.owner_id.def_id).0,
+    )
 }
