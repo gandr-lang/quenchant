@@ -38,6 +38,7 @@ use rustc_hir::ExprKind;
 use rustc_hir::HirId;
 use rustc_hir::ItemKind;
 use rustc_hir::Node;
+use rustc_hir::QPath;
 use rustc_hir::Ty;
 use rustc_hir::TyKind;
 use rustc_hir::def::Res;
@@ -51,6 +52,8 @@ use rustc_lint::impl_lint_pass;
 use rustc_middle::lint::LintLevelSource;
 use rustc_middle::ty;
 use rustc_middle::ty::TyCtxt;
+use rustc_span::ExpnKind;
+use rustc_span::MacroKind;
 use rustc_span::Span;
 use rustc_span::sym;
 
@@ -236,23 +239,39 @@ impl StdContainer
 ///
 /// # Specification
 /// - requires: `hir_id` is the node of a reported container finding.
-/// - ensures: returns the enclosing implementation node exactly when its
-///   `expect` attribute owns the expectation resolved at `hir_id`; otherwise
-///   returns `hir_id`.
+/// - ensures: returns the node of the local type when `hir_id` lies in an
+///   implementation that a derive writes for that type; else returns the
+///   enclosing implementation node exactly when its `expect` attribute owns the
+///   expectation resolved at `hir_id`; otherwise returns `hir_id`.
 /// - panics: none.
 /// - executable: none — rustc owns the lint-level map and HIR ancestry.
 ///
 /// # Adequacy
 /// - hypothesis: L3 — the container fixture distinguishes expectations on a
 ///   field, a type, an implementation, a configuration-derived implementation,
-///   a function, and no finding.
+///   a function, a type whose derive builds a container, and no finding.
 /// - witness: `tests::ui_std_container_expectations`
+/// - witness: `tests::ui_std_container`
 fn exception_site(
     cx: &LateContext<'_>,
     lint: &'static Lint,
     hir_id: HirId,
 ) -> HirId
 {
+    for (_, node) in cx.tcx.hir_parent_iter(hir_id) {
+        if let Node::Item(item) = node
+            && let ItemKind::Impl(implementation) = item.kind
+            && matches!(
+                item.span.ctxt().outer_expn_data().kind,
+                ExpnKind::Macro(MacroKind::Derive, _)
+            )
+            && let TyKind::Path(QPath::Resolved(_, path)) = implementation.self_ty.kind
+            && let Res::Def(_, definition) = path.res
+            && let Some(local) = definition.as_local()
+        {
+            return cx.tcx.local_def_id_to_hir_id(local);
+        }
+    }
     let LintLevelSource::Node { span, .. } = cx.tcx.lint_level_spec_at_node(lint, hir_id).src
     else {
         return hir_id;
