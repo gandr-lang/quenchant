@@ -290,6 +290,7 @@ mod inherited_exception
     /// - measure: remaining `Count` depth.
     /// - boundedness: each recursive call descends.
     /// - input recursion: structural descent over the input value.
+    #[inline]
     pub fn borrowed_approval(value: Count) -> Count
     {
         borrowed_approval(value)

@@ -68,7 +68,7 @@ LL | | }
    | |_^
 
 error: `- input recursion: none.` is refuted: a call inside this recursive cycle passes data derived from the function's own parameters
-  --> $DIR/recursion.rs:325:1
+  --> $DIR/recursion.rs:326:1
    |
 LL | / fn false_none_punctuated(value: Count) -> Count
 LL | | {
@@ -105,7 +105,7 @@ LL | | }
    | |_^
 
 error: recursion exception must be attached to this item: an `#[expect(recursion_forbidden, ..)]` on an enclosing module or on the crate root approves nothing inside it
-  --> $DIR/recursion.rs:293:5
+  --> $DIR/recursion.rs:294:5
    |
 LL | /     pub fn borrowed_approval(value: Count) -> Count
 LL | |     {
@@ -141,7 +141,7 @@ LL | | }
    | |_^
 
 error: `# Termination` section must contain exactly the bullets `- reason:`, `- measure:`, `- boundedness:`, `- input recursion:`, in that order, each with a value
-  --> $DIR/recursion.rs:314:1
+  --> $DIR/recursion.rs:315:1
    |
 LL | / fn subheading_terminated_section(value: Count) -> Count
 LL | | {

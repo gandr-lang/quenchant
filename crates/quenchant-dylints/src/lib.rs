@@ -161,6 +161,7 @@ use rustc_session::Session;
 use rustc_span::Span;
 use rustc_span::hygiene::ExpnKind;
 use rustc_span::hygiene::MacroKind;
+use rustc_span::sym;
 
 use crate::adequacy::ADEQUACY_BLOCK_GRAMMAR;
 use crate::adequacy::ADEQUACY_PRESENT;
@@ -1098,17 +1099,20 @@ fn exception_state(
 /// # Specification
 /// - requires: `span` is the source of a resolved lint level, and `hir_id`
 ///   identifies the item the level was resolved at.
-/// - ensures: answers affirmatively exactly when one of the item's own
+/// - ensures: answers affirmatively exactly when one of the item's own `expect`
 ///   attributes encloses `span`, which distinguishes an attribute written on
-///   the item from one inherited through the HIR ancestry.
+///   the item from one inherited through the HIR ancestry. No other attribute
+///   is read, so a parsed attribute such as `#[inline]`, which has no span,
+///   passes.
 /// - provides: the item-level requirement of the recursion exception.
 /// - panics: none.
 ///
 /// # Adequacy
 /// - hypothesis: L2 — compiler fixtures contrast accepted and refused forms
-///   through their observable diagnostics.
+///   through their observable diagnostics; a function with `#[inline]` under a
+///   module's expectation is refused, not a compiler panic.
 /// - witness: `tests::ui`
-#[spec(ensures: |output| output.0 == cx.tcx.hir_attrs(hir_id).iter().any(|attribute| attribute.span().contains(span)))]
+#[spec(ensures: |output| output.0 == cx.tcx.hir_attrs(hir_id).iter().any(|attribute| attribute.has_name(sym::expect) && attribute.span().contains(span)))]
 fn expectation_on_item(
     cx: &LateContext<'_>,
     hir_id: HirId,
@@ -1119,7 +1123,7 @@ fn expectation_on_item(
         cx.tcx
             .hir_attrs(hir_id)
             .iter()
-            .any(|attr| attr.span().contains(span)),
+            .any(|attribute| attribute.has_name(sym::expect) && attribute.span().contains(span)),
     )
 }
 

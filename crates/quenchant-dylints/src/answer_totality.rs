@@ -45,6 +45,7 @@ use rustc_lint::Lint;
 use rustc_middle::lint::LintLevelSource;
 use rustc_middle::ty::TyCtxt;
 use rustc_span::Span;
+use rustc_span::sym;
 
 use crate::semantic::DiagnosticText;
 use crate::semantic::ExpectationOnItem;
@@ -285,20 +286,23 @@ pub fn site_exception(
 ///
 /// # Specification
 /// - requires: `span` is the source of a lint level resolved at `hir_id`.
-/// - ensures: answers affirmatively exactly when an attribute of `hir_id`, or
-///   of a node between it and its enclosing item, the item included, encloses
-///   `span`.
+/// - ensures: answers affirmatively exactly when an `expect` attribute of
+///   `hir_id`, or of a node between it and its enclosing item, the item
+///   included, encloses `span`. No other attribute is read, so a parsed
+///   attribute such as `#[inline]`, which has no span, passes.
 /// - panics: none.
 ///
 /// # Adequacy
 /// - hypothesis: L3 — a reasoned expectation on the function, on a statement
-///   and on an arm is at the site; one on the enclosing module is not.
+///   and on an arm is at the site; one on the enclosing module is not, and the
+///   walk reads past the `#[inline]` of a function under that module.
 /// - witness: `tests::ui_answer_totality`
 /// - witness: `tests::ui_answer_totality_refused`
+/// - witness: `tests::ui_trait_object`
 #[spec(ensures: |output| output.0 == core::iter::once(hir_id)
     .chain(cx.tcx.hir_parent_id_iter(hir_id).take_while(|&parent| parent != CRATE_HIR_ID))
     .take_while(|&node| node.owner == hir_id.owner)
-    .any(|node| cx.tcx.hir_attrs(node).iter().any(|attribute| attribute.span().contains(span))))]
+    .any(|node| cx.tcx.hir_attrs(node).iter().any(|attribute| attribute.has_name(sym::expect) && attribute.span().contains(span))))]
 fn attribute_at_site(
     cx: &LateContext<'_>,
     hir_id: HirId,
@@ -318,7 +322,7 @@ fn attribute_at_site(
         cx.tcx
             .hir_attrs(node)
             .iter()
-            .any(|attribute| attribute.span().contains(span))
+            .any(|attribute| attribute.has_name(sym::expect) && attribute.span().contains(span))
     }))
 }
 

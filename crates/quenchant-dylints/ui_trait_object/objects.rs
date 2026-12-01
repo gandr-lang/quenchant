@@ -65,6 +65,7 @@ fn unreasoned() -> Result<(), Box<dyn Error>>
 )]
 mod inherited
 {
+    #[inline]
     pub fn boxed() -> Result<(), Box<dyn std::error::Error>>
     {
         Ok(())
