@@ -24,10 +24,10 @@ LL |     callback(1)
    = help: move the allocation out of the function, or declare it under `# Cost` as `- allocation: <what>, <why>`, the why one of `setup`, `growth within <the source of the capacity>`, `error path`, `diagnostic` and `durable by <the key>`; a site that keeps it states why with `#[expect(allocation_free_region, reason = "...")]`
 
 error: this call reaches a call into the allocator, in `std::alloc::Global::alloc_impl_runtime`, and its function's `# Cost` declares no allocation
-  --> $DIR/refused.rs:28:5
+  --> $DIR/refused.rs:27:19
    |
-LL |     make().len()
-   |     ^^^^^^
+LL |     let make = || vec![1_u8];
+   |                   ^^^^^^^^^^
    |
    = help: move the allocation out of the function, or declare it under `# Cost` as `- allocation: <what>, <why>`, the why one of `setup`, `growth within <the source of the capacity>`, `error path`, `diagnostic` and `durable by <the key>`; a site that keeps it states why with `#[expect(allocation_free_region, reason = "...")]`
 

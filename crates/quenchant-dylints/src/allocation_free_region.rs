@@ -658,15 +658,20 @@ fn answers(
 /// # Specification
 /// - ensures: in [`Mode::Every`] the call stays as it is. In [`Mode::Origin`],
 ///   a type parameter's trait method is free, and so is a body whose function
-///   [`answers`]; every other call stays as it is.
+///   [`answers`], or a closure whose enclosing function answers: that function
+///   refuses the closure's calls where they stand. Every other call stays as it
+///   is.
 /// - panics: none.
 /// - executable: none — the outcome is [`answers`] over the call, which a
 ///   predicate could only repeat.
 ///
 /// # Adequacy
 /// - hypothesis: L3 — the default fixture's generic root calls a trait method
-///   of its parameter and is accepted; the marked fixture's is refused.
+///   of its parameter and is accepted; the marked fixture's is refused. The
+///   wrapper of the enforcing `spec` attribute calls the closure that holds the
+///   body, and is not refused at the attribute.
 /// - witness: `tests::ui_allocation_default`
+/// - witness: `tests::ui_allocation_default_specified`
 /// - witness: `tests::ui_cost_shape`
 fn bounded<'tcx>(
     tcx: TyCtxt<'tcx>,
@@ -680,7 +685,11 @@ fn bounded<'tcx>(
     };
     match call {
         Call::Allocates(Cause::Parameter) => Call::Free,
-        Call::Body(instance) if answers(tcx, crates, instance.def_id()).0 => Call::Free,
+        Call::Body(instance)
+            if answers(tcx, crates, tcx.typeck_root_def_id(instance.def_id())).0 =>
+        {
+            Call::Free
+        },
         Call::Free | Call::Allocates(_) | Call::Body(_) => call,
     }
 }
@@ -1711,10 +1720,13 @@ impl Tally
 ///
 /// The lint refuses an allocation at its origin. A call of a function that
 /// the default holds, in this crate or in a crate the key names, is free, and
-/// that function answers for itself. A closure, a body that a macro of
-/// another crate expands, and a body of any other crate are read in turn. At
-/// a generic root, a trait method of a type parameter is free: the lint reads
-/// the implementation where a caller's instance resolves the parameter.
+/// that function answers for itself. A closure answers with the function that
+/// defines it: the lint refuses each call of the closure where it stands, also
+/// when an attribute macro of another crate moves a body into a closure. A
+/// body that a macro of another crate expands, and a body of any other crate,
+/// are read in turn. At a generic root, a trait method of a type parameter is
+/// free: the lint reads the implementation where a caller's instance resolves
+/// the parameter.
 ///
 /// A site that keeps its allocation states why with
 /// `#[expect(allocation_free_region, reason = "…")]` at the call. An
@@ -1949,13 +1961,16 @@ impl<'tcx> AllocationFreeRegion<'tcx>
     /// allocation at its origin.
     ///
     /// # Specification
-    /// - ensures: for each call of `owner` that reaches an allocation when a
-    ///   function the default holds answers for itself, one refusal at
-    ///   [`reported_at`] the call with [`report_refusing`], which also refuses
-    ///   an exception the site does not state properly. In a test target, a
-    ///   site whose level is no expectation is not reported. When `count`
-    ///   holds, nothing is reported. Returns the cause of the first such call,
-    ///   or `Absent` when no call reaches one.
+    /// - ensures: for each call of `owner`, or of a closure that `owner`
+    ///   defines, that reaches an allocation when a function the default holds
+    ///   answers for itself, one refusal at [`reported_at`] the call with
+    ///   [`report_refusing`], which also refuses an exception the site does not
+    ///   state properly. A closure of `owner` answers with `owner`
+    ///   ([`bounded`]), so a call in it is refused where it stands, also when
+    ///   an attribute macro of another crate moves the body into the closure.
+    ///   In a test target, a site whose level is no expectation is not
+    ///   reported. When `count` holds, nothing is reported. Returns the cause
+    ///   of the first such call, or `Absent` when no call reaches one.
     /// - panics: none.
     /// - executable: none — the outcome is emitted diagnostics.
     ///
@@ -1963,9 +1978,11 @@ impl<'tcx> AllocationFreeRegion<'tcx>
     /// - hypothesis: L3 — the default fixture refuses a push, a `format!`, a
     ///   call through `dyn`, a closure that allocates and a derived `Clone` of
     ///   a vector, and accepts a reasoned site; the refused exceptions are
-    ///   reported at the crate root.
+    ///   reported at the crate root. A body under the enforcing `spec`
+    ///   attribute is refused at its push, not at the attribute.
     /// - witness: `tests::ui_allocation_default`
     /// - witness: `tests::ui_allocation_default_test_target`
+    /// - witness: `tests::ui_allocation_default_specified`
     fn refuse_origin(
         &mut self,
         cx: &LateContext<'tcx>,
@@ -1974,63 +1991,68 @@ impl<'tcx> AllocationFreeRegion<'tcx>
     ) -> Maybe<Cause, origin_reading::NoAllocation>
     {
         let tcx = cx.tcx;
-        let typing_env = TypingEnv::post_analysis(tcx, owner);
-        let root = Instance::new_raw(
-            owner.to_def_id(),
-            GenericArgs::identity_for_item(tcx, owner),
-        );
         let mode = Mode::Origin(&self.settings.crates);
         let mut first = Maybe::Absent(origin_reading::NoAllocation::Free);
-        for (span, lint_root, call) in calls(tcx, typing_env, root) {
-            let reach = match bounded(tcx, mode, call) {
-                Call::Free => Reach::Free,
-                Call::Allocates(cause) => Reach::Allocates(Witness {
-                    cause,
-                    span,
-                    owner: owner.to_def_id(),
-                }),
-                Call::Body(callee) => self.origin.of(tcx, typing_env, callee, mode),
-            };
-            let Reach::Allocates(witness) = reach
-            else {
-                continue;
-            };
-            if matches!(first, Maybe::Absent(_)) {
-                first = Maybe::Present(witness.cause);
+        let closures = tcx
+            .nested_bodies_within(owner)
+            .iter()
+            .filter(|nested| tcx.is_closure_like(nested.to_def_id()));
+        for body in core::iter::once(owner).chain(closures) {
+            let typing_env = TypingEnv::post_analysis(tcx, body);
+            let root =
+                Instance::new_raw(body.to_def_id(), GenericArgs::identity_for_item(tcx, body));
+            for (span, lint_root, call) in calls(tcx, typing_env, root) {
+                let reach = match bounded(tcx, mode, call) {
+                    Call::Free => Reach::Free,
+                    Call::Allocates(cause) => Reach::Allocates(Witness {
+                        cause,
+                        span,
+                        owner: body.to_def_id(),
+                    }),
+                    Call::Body(callee) => self.origin.of(tcx, typing_env, callee, mode),
+                };
+                let Reach::Allocates(witness) = reach
+                else {
+                    continue;
+                };
+                if matches!(first, Maybe::Absent(_)) {
+                    first = Maybe::Present(witness.cause);
+                }
+                if count.0 {
+                    continue;
+                }
+                let hir_id = match lint_root {
+                    Maybe::Present(hir_id) => hir_id,
+                    Maybe::Absent(_) => tcx.local_def_id_to_hir_id(body),
+                };
+                if tcx.sess.is_test_crate()
+                    && tcx
+                        .lint_level_spec_at_node(ALLOCATION_FREE_REGION, hir_id)
+                        .level()
+                        != Level::Expect
+                {
+                    continue;
+                }
+                let place = if witness.span == span || witness.owner.is_local() {
+                    String::new()
+                }
+                else {
+                    format!(", in `{}`", tcx.def_path_str(witness.owner))
+                };
+                report_refusing(
+                    cx,
+                    ALLOCATION_FREE_REGION,
+                    hir_id,
+                    reported_at(tcx, span),
+                    format!(
+                        "this call reaches {}{place}, and its function's `# Cost` declares no \
+                         allocation",
+                        reason(witness.cause).0
+                    ),
+                    DiagnosticText(HELP),
+                    &REFUSALS,
+                );
             }
-            if count.0 {
-                continue;
-            }
-            let hir_id = match lint_root {
-                Maybe::Present(hir_id) => hir_id,
-                Maybe::Absent(_) => tcx.local_def_id_to_hir_id(owner),
-            };
-            if tcx.sess.is_test_crate()
-                && tcx
-                    .lint_level_spec_at_node(ALLOCATION_FREE_REGION, hir_id)
-                    .level()
-                    != Level::Expect
-            {
-                continue;
-            }
-            let place = if witness.span == span || witness.owner.is_local() {
-                String::new()
-            }
-            else {
-                format!(", in `{}`", tcx.def_path_str(witness.owner))
-            };
-            report_refusing(
-                cx,
-                ALLOCATION_FREE_REGION,
-                hir_id,
-                reported_at(tcx, span),
-                format!(
-                    "this call reaches {}{place}, and its function's `# Cost` declares no allocation",
-                    reason(witness.cause).0
-                ),
-                DiagnosticText(HELP),
-                &REFUSALS,
-            );
         }
         first
     }
