@@ -33,7 +33,11 @@
 //! loop, or the receiver `self` of a function that a role repeats
 //! ([`reread`]). A copy that a closure returns to a call stays accepted: the
 //! call can run the closure once for each new key, and the pass can change
-//! each copy after.
+//! each copy after. A copy that the pass changes after its `let` is accepted,
+//! because no two passes keep equal copies. A copy that a field or a
+//! parameter of another crate takes by a type with no type parameter is
+//! accepted, because the foreign declaration must own it and no shared value
+//! can stand in its place.
 //!
 //! Clippy's `redundant_clone`, `unnecessary_to_owned` and `implicit_clone`
 //! refuse copies a move or a borrow serves within one statement; this lint
@@ -47,12 +51,16 @@ use clippy_utils::ty::is_copy;
 use quenchant_shape::shape::Maybe;
 use rustc_hir::Expr;
 use rustc_hir::ExprKind;
+use rustc_hir::Node;
+use rustc_hir::PatKind;
+use rustc_hir::def::DefKind;
 use rustc_hir::def_id::DefId;
 use rustc_lint::LateContext;
 use rustc_lint::LateLintPass;
 use rustc_lint::declare_lint;
 use rustc_lint::impl_lint_pass;
 use rustc_middle::ty::TyCtxt;
+use rustc_middle::ty::TypeVisitableExt as _;
 use rustc_span::sym;
 
 use crate::cost_shape::Divergence;
@@ -79,7 +87,7 @@ use crate::walk_summary::standard_name;
 declare_lint! {
     /// ### What it does
     ///
-    /// Refuses `clone()`, `Option::cloned()`, `Result::cloned()`, `to_vec()` or `to_owned()` inside a `loop`, `while` or `for` body, a closure an iterator or a standard container calls once per element, or a function that a loop, an `Iterator::next` role or a repeated caller repeats, when the copy's type owns a heap allocation by its structure and the copy is dropped before the next pass, or copies a value the repetition reads again and does not change.
+    /// Refuses `clone()`, `Option::cloned()`, `Result::cloned()`, `to_vec()` or `to_owned()` inside a `loop`, `while` or `for` body, a closure an iterator or a standard container calls once per element, or a function that a loop, an `Iterator::next` role or a repeated caller repeats, when the copy's type owns a heap allocation by its structure and the copy is dropped before the next pass, or copies a value the repetition reads again and does not change into a place where a shared value can serve.
     ///
     /// ### Why is this bad?
     ///
@@ -87,7 +95,7 @@ declare_lint! {
     ///
     /// ### Accepted forms
     ///
-    /// The copy's type decides: a `Copy` type, a type whose components are all plain data, and an `Rc` or `Arc` are accepted, and so is a type whose ownership the site cannot read, such as a type parameter. A copy that leaves the pass — stored, pushed, returned or handed on by value — is accepted unless it copies a value the repetition reads again and does not change; a copy that a closure returns to a call is accepted. So is a copy outside any loop, in a loop over an array or a range with constant bounds, in a pass it leaves at once and on a path that diverges.
+    /// The copy's type decides: a `Copy` type, a type whose components are all plain data, and an `Rc` or `Arc` are accepted, and so is a type whose ownership the site cannot read, such as a type parameter. A copy that leaves the pass — stored, pushed, returned or handed on by value — is accepted unless it copies a value the repetition reads again and does not change; a copy that a closure returns to a call, a copy that the pass changes after its `let`, and a copy that a field or a parameter of another crate owns by a type with no type parameter are accepted. So is a copy outside any loop, in a loop over an array or a range with constant bounds, in a pass it leaves at once and on a path that diverges.
     ///
     /// ### Clippy
     ///
@@ -137,6 +145,11 @@ quenchant_shape::reason_enum! {
             Diverges,
             /// The copy leaves the pass.
             Escapes,
+            /// The pass changes the copy, so no two passes keep equal copies.
+            Changed,
+            /// A declaration of another crate owns the copy by a type with no
+            /// parameter, so no shared value can stand in its place.
+            ForeignOwned,
         }
     }
 }
@@ -294,7 +307,9 @@ pub fn copying_method(
 ///   path that does not diverge ([`divergence`]); then `Dropped` when the copy
 ///   does not leave the pass ([`pass_escape`]), else `Equal` when the receiver
 ///   is a local the repetition reads again ([`reread`]) and does not change
-///   ([`pass_mutation`]) and no closure returns the copy ([`returned_by`]).
+///   ([`pass_mutation`]), no closure returns the copy ([`returned_by`]), the
+///   pass does not change the copy ([`changed`]) and no declaration of another
+///   crate owns it ([`foreign_owner`]).
 /// - ensures: `Absent` with the first reason that holds otherwise, in the order
 ///   the body tests them; a type parameter's copy is `Absent(Unknown)`.
 /// - panics: none.
@@ -306,8 +321,9 @@ pub fn copying_method(
 ///   holding a map and an `Option` of a boxed value, each dropped in its pass,
 ///   and a copy of an unchanged outer value stored in each pass; and accept a
 ///   `Copy` struct, a struct of plain fields, an `Rc`, a type parameter, a copy
-///   of each element pushed outward, a copy a closure returns to a map's entry
-///   and a copy outside any loop.
+///   of each element pushed outward, a copy a closure returns to a map's entry,
+///   a copy the pass changes, a copy a foreign field or parameter owns and a
+///   copy outside any loop.
 /// - witness: `tests::ui_cost_shape`
 pub fn copy<'tcx>(
     cx: &LateContext<'tcx>,
@@ -386,8 +402,158 @@ pub fn copy<'tcx>(
     if !equal {
         return Maybe::Absent(clone_reading::Unrefused::Escapes);
     }
+    if changed(cx, expr, scope) == Mutation::Mutated {
+        return Maybe::Absent(clone_reading::Unrefused::Changed);
+    }
+    if foreign_owner(cx, expr) == ForeignOwner::Fixed {
+        return Maybe::Absent(clone_reading::Unrefused::ForeignOwned);
+    }
     Maybe::Present(Copied {
         repetition: found,
         waste: Waste::Equal,
     })
+}
+
+/// Whether the pass changes the copy that `copy` binds: a copy that the pass
+/// changes is no equal copy of its original.
+///
+/// # Specification
+/// - ensures: `Mutated` exactly when `copy` initializes a plain `let` binding
+///   that the pass of `scope` borrows mutably or assigns to
+///   ([`pass_mutation`]).
+/// - panics: none.
+/// - executable: none — the outcome is the compiler's use walk, which a
+///   predicate could only repeat.
+///
+/// # Adequacy
+/// - hypothesis: L3 — a copy of an outer arena that each pass extends is
+///   accepted, and the same copy only read is refused.
+/// - witness: `tests::ui_cost_shape`
+fn changed<'tcx>(
+    cx: &LateContext<'tcx>,
+    copy: &'tcx Expr<'tcx>,
+    scope: &'tcx Expr<'tcx>,
+) -> Mutation
+{
+    if let Node::LetStmt(binding) = cx.tcx.parent_hir_node(copy.hir_id)
+        && binding.init.is_some_and(|init| init.hir_id == copy.hir_id)
+        && let PatKind::Binding(_, local, _, None) = binding.pat.kind
+    {
+        pass_mutation(cx, local, scope)
+    }
+    else {
+        Mutation::Untouched
+    }
+}
+
+/// Whether a declaration of another crate owns the copy.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ForeignOwner
+{
+    /// A field or a parameter of another crate takes the copy by a type with
+    /// no parameter, so no shared value can stand in its place.
+    Fixed,
+    /// No such declaration takes the copy.
+    Open,
+}
+
+/// Whether a field of a struct of another crate, or a parameter of a
+/// function of another crate, takes `copy` by a declared type with no type
+/// parameter: `TextEdit { new_text: name.to_owned(), .. }` must own a
+/// `String`, so an `Arc` of one cannot serve.
+///
+/// # Specification
+/// - ensures: `Fixed` exactly when `copy` is the value of a field of a struct
+///   expression whose struct is defined in another crate, or an argument of a
+///   call of a function, a method or a constructor defined in another crate,
+///   and the declared type at that field or argument has no type parameter.
+/// - panics: none.
+/// - executable: none — the outcome is the compiler's declarations, which a
+///   predicate could only read again.
+///
+/// # Adequacy
+/// - hypothesis: L3 — a copy that a field of `std::process::Output` takes and a
+///   copy that `String::from_utf8` takes are accepted, and a copy that
+///   `Vec::push` takes, by a type parameter, is refused.
+/// - witness: `tests::ui_cost_shape`
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "`Node` and `ExprKind` are rustc's, their variants moving with the pinned nightly; \
+              only a struct field, a call and a method call hand the copy to a declaration"
+)]
+fn foreign_owner<'tcx>(
+    cx: &LateContext<'tcx>,
+    copy: &'tcx Expr<'tcx>,
+) -> ForeignOwner
+{
+    let fixed = |declared: rustc_middle::ty::Ty<'_>| !declared.has_param();
+    let owned = match cx.tcx.parent_hir_node(copy.hir_id) {
+        Node::ExprField(field) => {
+            let Node::Expr(whole) = cx.tcx.parent_hir_node(field.hir_id)
+            else {
+                return ForeignOwner::Open;
+            };
+            match cx.typeck_results().expr_ty(whole).ty_adt_def() {
+                Some(definition) if !definition.did().is_local() => definition
+                    .all_fields()
+                    .find(|declared| declared.name == field.ident.name)
+                    .is_some_and(|declared| {
+                        fixed(
+                            cx.tcx
+                                .type_of(declared.did)
+                                .instantiate_identity()
+                                .skip_norm_wip(),
+                        )
+                    }),
+                _ => false,
+            }
+        },
+        Node::Expr(call) => {
+            let (callee, receivers, arguments) = match call.kind {
+                ExprKind::Call(function, arguments) => match function.kind {
+                    ExprKind::Path(ref path) => (
+                        cx.qpath_res(path, function.hir_id).opt_def_id(),
+                        0_usize,
+                        arguments,
+                    ),
+                    _ => (None, 0_usize, arguments),
+                },
+                ExprKind::MethodCall(_, _, arguments, _) => (
+                    cx.typeck_results().type_dependent_def_id(call.hir_id),
+                    1_usize,
+                    arguments,
+                ),
+                _ => (None, 0_usize, &[][..]),
+            };
+            callee
+                .filter(|&callee| {
+                    !callee.is_local()
+                        && matches!(
+                            cx.tcx.def_kind(callee),
+                            DefKind::Fn | DefKind::AssocFn | DefKind::Ctor(..)
+                        )
+                })
+                .and_then(|callee| {
+                    let position = arguments
+                        .iter()
+                        .position(|argument| argument.hir_id == copy.hir_id)?;
+                    cx.tcx
+                        .fn_sig(callee)
+                        .instantiate_identity()
+                        .skip_norm_wip()
+                        .skip_binder()
+                        .inputs()
+                        .get(position.saturating_add(receivers))
+                        .copied()
+                })
+                .is_some_and(fixed)
+        },
+        _ => false,
+    };
+    if owned {
+        ForeignOwner::Fixed
+    }
+    else {
+        ForeignOwner::Open
+    }
 }
