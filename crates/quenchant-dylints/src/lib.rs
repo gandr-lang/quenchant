@@ -1948,7 +1948,7 @@ repeated_call_crates = [1, "", "*"]
     /// target. The crate `untaken` is not listed.
     const STD_CONTAINER_CRATES: &str = r#"
 [quenchant-dylints]
-std_container_crates = ["expectations", "refused", "target"]
+std_container_crates = ["derived", "expectations", "refused", "target"]
 "#;
 
     /// A number, an empty entry and the bare `*` among the crates.
@@ -1976,6 +1976,21 @@ std_container_crates = [1, "", "*"]
         .rustc_flags(trait_object_flags())
         .dylint_toml(STD_CONTAINER_CRATES)
         .run();
+    }
+
+    #[test]
+    fn ui_std_container_derived()
+    {
+        let mut flags = fixture_extern_flags();
+        flags.extend(
+            trait_object_flags()
+                .into_iter()
+                .filter(|flag| !flag.starts_with("--edition")),
+        );
+        dylint_testing::ui::Test::src_base(env!("CARGO_CRATE_NAME"), "ui_std_container_derived")
+            .rustc_flags(flags)
+            .dylint_toml(STD_CONTAINER_CRATES)
+            .run();
     }
 
     #[test]
