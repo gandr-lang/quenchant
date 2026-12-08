@@ -170,7 +170,7 @@ allow-build-scripts = [
   # Cargo metadata requires serde_core's compiler capability probe.
   "serde_core@1.0.229",
   # Gate reports require serde_json's compiler capability probe.
-  "serde_json@1.0.154",
+  "serde_json@1.0.157",
   # Dylint's rustfix stack requires thiserror 1's compiler probe.
   "thiserror@1.0.69",
   # Cargo metadata requires thiserror 2's compiler probe.
