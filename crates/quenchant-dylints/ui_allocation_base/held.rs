@@ -40,9 +40,30 @@ fn main()
     located(&mut directories);
     let mut commands = Vec::new();
     commanded(&mut commands);
+    read(&mut values, &Pair::default());
 }
 
 fn located(directories: &mut Vec<&'static str>)
 {
     directories.push(env!("CARGO_MANIFEST_DIR"));
+}
+
+// `read` reads the field `second` of `Pair`. The head adds the field `added`
+// before it, so the index of `second` moves and its name does not: the hash
+// of `read` is the base's.
+#[derive(Default)]
+#[expect(dead_code, reason = "the fixture reads one field")]
+struct Pair
+{
+    added: u32,
+    first: u32,
+    second: u32,
+}
+
+fn read(
+    values: &mut Vec<u32>,
+    pair: &Pair,
+)
+{
+    values.push(pair.second);
 }
