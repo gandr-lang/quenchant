@@ -2091,7 +2091,8 @@ std_container_crates = [1, "", "*"]
     /// `clap_builder` before any path names `clap`, so the crate that defines
     /// `Command` loads before the crate that re-exports it, as a crate's first
     /// `use` of a dependency does. The function that holds a `Command` is
-    /// kept.
+    /// kept. The head adds a field before the field that a function reads,
+    /// and that function is kept.
     #[test]
     fn ui_allocation_base()
     {
@@ -2159,7 +2160,7 @@ std_container_crates = [1, "", "*"]
             writeln!(lines, "{value}").expect("a string takes each record");
         }
         assert_eq!(
-            hashed, 6,
+            hashed, 7,
             "each function of the fixture has a body hash: {text}"
         );
         std::fs::create_dir_all(&base).expect("the base directory can be made");

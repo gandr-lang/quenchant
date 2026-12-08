@@ -127,6 +127,12 @@ use rustc_lint::EarlyLintPass;
 use rustc_lint::LateContext;
 use rustc_lint::LateLintPass;
 use rustc_lint::impl_lint_pass;
+use rustc_middle::mir::Body;
+use rustc_middle::mir::Location;
+use rustc_middle::mir::Place;
+use rustc_middle::mir::ProjectionElem;
+use rustc_middle::mir::visit::PlaceContext;
+use rustc_middle::mir::visit::Visitor as _;
 use rustc_middle::ty;
 use rustc_middle::ty::Instance;
 use rustc_middle::ty::InstanceKind;
@@ -1360,7 +1366,7 @@ fn item_record(
 /// The version of the canonical text of [`BodyHasher`]. A change of the text
 /// that an unchanged body prints raises it, so that no base of the earlier text
 /// reads as changed.
-const TEXT_VERSION: &str = "mir-text-3";
+const TEXT_VERSION: &str = "mir-text-4";
 
 /// The text that stands for the compiling crate's manifest directory in a
 /// body's text. A base builds in another directory than its head, so the path
@@ -1407,7 +1413,9 @@ pub fn body_scheme() -> String
 /// session's numbering enters the hash. The span that a closure's type prints
 /// after `@` is dropped. The compiling crate's manifest directory, which
 /// `env!("CARGO_MANIFEST_DIR")` writes into a constant, prints as
-/// [`MANIFEST_TOKEN`].
+/// [`MANIFEST_TOKEN`]. A place prints each field of a struct, a union or an
+/// enum variant by its name, so a field that a change adds before it keeps
+/// the hash of each function that reads it.
 ///
 /// The compiler's stable hash is no fit. It names a definition by a hash that
 /// holds the crate's `StableCrateId`, which moves with `-C metadata`. Its
@@ -1425,8 +1433,12 @@ pub struct BodyHasher<'tcx>
     scheme: String,
     /// The compiling crate's manifest directory, empty outside Cargo.
     manifest: String,
-    /// The line with each manifest directory replaced, kept for the next.
+    /// The line with each manifest directory or place replaced, kept for the
+    /// next.
     replaced: String,
+    /// The text of each place of one body that projects a field, beside its
+    /// text with each field by its name, the longest text first.
+    places: Vec<(String, String)>,
 }
 
 impl<'tcx> BodyHasher<'tcx>
@@ -1444,6 +1456,7 @@ impl<'tcx> BodyHasher<'tcx>
             scheme: body_scheme(),
             manifest: std::env::var("CARGO_MANIFEST_DIR").unwrap_or_default(),
             replaced: String::new(),
+            places: Vec::new(),
         }
     }
 
@@ -1511,7 +1524,8 @@ impl<'tcx> BodyHasher<'tcx>
     /// - ensures: the argument count and each local's type form one line; then
     ///   each statement forms one line, and each terminator one line after its
     ///   block's name. Each line enters `hasher` through [`BodyHasher::feed`],
-    ///   with paths untrimmed.
+    ///   with paths untrimmed, and with the places of [`FieldPlaces`] of the
+    ///   body by [`write_named`].
     /// - fails: the error of the compiler's printer, at the first line it
     ///   refuses.
     /// - panics: none.
@@ -1522,6 +1536,10 @@ impl<'tcx> BodyHasher<'tcx>
     /// - hypothesis: L3 — as [`BodyHasher::body`].
     /// - witness: `tests::ui_evidence`
     /// - witness: `tests::ui_allocation_base`
+    ///
+    /// # Cost
+    /// - allocation: the two texts of each place of the body that projects a
+    ///   field, growth within the body
     fn write_body(
         &mut self,
         hasher: &mut StableHasher,
@@ -1531,6 +1549,22 @@ impl<'tcx> BodyHasher<'tcx>
         use core::fmt::Write as _;
 
         let body = self.tcx.optimized_mir(def_id);
+        let mut found = FieldPlaces::default();
+        found.visit_body(body);
+        self.places.clear();
+        for place in found.0 {
+            let mut printed = String::new();
+            let mut named = String::new();
+            with_no_visible_paths!(with_no_trimmed_paths!(write!(printed, "{place:?}")))?;
+            with_no_visible_paths!(with_no_trimmed_paths!(write_named(
+                self.tcx, body, place, &mut named
+            )))?;
+            self.places.push((printed, named));
+        }
+        self.places
+            .retain(|&(ref printed, ref named)| printed != named);
+        self.places
+            .sort_by_key(|&(ref printed, _)| core::cmp::Reverse(printed.len()));
         self.line.clear();
         with_no_visible_paths!(with_no_trimmed_paths!(write!(
             self.line,
@@ -1564,24 +1598,28 @@ impl<'tcx> BodyHasher<'tcx>
         Ok(())
     }
 
-    /// Hash the line of text, with each manifest directory replaced, each
-    /// allocation renumbered and each span after `@` dropped.
+    /// Hash the line of text, with each place of [`BodyHasher::places`] and
+    /// each manifest directory replaced, each allocation renumbered and each
+    /// span after `@` dropped.
     ///
     /// # Specification
     /// - ensures: the line enters `hasher` as written, then a line end, except
-    ///   in three forms. Each occurrence of the compiling crate's manifest
-    ///   directory enters as [`MANIFEST_TOKEN`]. `alloc` followed by digits, at
-    ///   the start of a word, enters as `alloc` and the order of the number's
-    ///   first use in this function. An `@` enters alone, and the text after it
-    ///   up to the next `}` does not enter.
+    ///   in four forms. Each place of [`BodyHasher::places`], the longest
+    ///   first, enters by its text with each field by its name. Each occurrence
+    ///   of the compiling crate's manifest directory enters as
+    ///   [`MANIFEST_TOKEN`]. `alloc` followed by digits, at the start of a
+    ///   word, enters as `alloc` and the order of the number's first use in
+    ///   this function. An `@` enters alone, and the text after it up to the
+    ///   next `}` does not enter.
     /// - panics: none.
     /// - executable: none — the outcome is the hasher's state, which a
     ///   predicate could only compute again.
     ///
     /// # Adequacy
     /// - hypothesis: L3 — the base fixture compiles under two values of `-C
-    ///   metadata` and of the manifest directory, and the evidence fixture's
-    ///   closure and constants hash the same across two runs.
+    ///   metadata` and of the manifest directory, and with a field before the
+    ///   field that a function reads; the evidence fixture's closure and
+    ///   constants hash the same across two runs.
     /// - witness: `tests::ui_evidence`
     /// - witness: `tests::ui_allocation_base`
     fn feed(
@@ -1589,15 +1627,17 @@ impl<'tcx> BodyHasher<'tcx>
         hasher: &mut StableHasher,
     )
     {
-        if !self.manifest.is_empty() && self.line.contains(self.manifest.as_str()) {
-            self.replaced.clear();
-            for (index, piece) in self.line.split(self.manifest.as_str()).enumerate() {
-                if index > 0 {
-                    self.replaced.push_str(MANIFEST_TOKEN);
-                }
-                self.replaced.push_str(piece);
-            }
-            core::mem::swap(&mut self.line, &mut self.replaced);
+        for &(ref printed, ref named) in &self.places {
+            replace_all(&mut self.line, &mut self.replaced, Replaced {
+                from: printed,
+                to: named,
+            });
+        }
+        if !self.manifest.is_empty() {
+            replace_all(&mut self.line, &mut self.replaced, Replaced {
+                from: &self.manifest,
+                to: MANIFEST_TOKEN,
+            });
         }
         let mut rest = self.line.as_str();
         while let Some(at) = rest.find(['@', 'a']) {
@@ -1635,6 +1675,158 @@ impl<'tcx> BodyHasher<'tcx>
         hasher.write(rest.as_bytes());
         hasher.write(b"\n");
     }
+}
+
+/// The places of a body that project a field, each once, in the order of the
+/// visit.
+#[derive(Default)]
+#[repr(transparent)]
+struct FieldPlaces<'tcx>(FxIndexSet<Place<'tcx>>);
+
+impl<'tcx> rustc_middle::mir::visit::Visitor<'tcx> for FieldPlaces<'tcx>
+{
+    /// Note a place that projects a field.
+    ///
+    /// # Specification
+    /// - ensures: a place with a field among its projections is in the set; any
+    ///   other place is passed over.
+    /// - panics: none.
+    /// - executable: none — the outcome is the visited body's places.
+    ///
+    /// # Adequacy
+    /// - hypothesis: L3 — the base fixture reads a field of a struct behind a
+    ///   reference, and its head adds a field before it.
+    /// - witness: `tests::ui_allocation_base`
+    ///
+    /// # Cost
+    /// - allocation: the set of the body's places, growth within the body
+    fn visit_place(
+        &mut self,
+        place: &Place<'tcx>,
+        _: PlaceContext,
+        _: Location,
+    )
+    {
+        if place
+            .projection
+            .iter()
+            .any(|element| matches!(element, ProjectionElem::Field(..)))
+        {
+            self.0.insert(*place);
+        }
+    }
+}
+
+/// Write the text of `place` with each field of a struct, a union or an enum
+/// variant by its name.
+///
+/// # Specification
+/// - ensures: the local, then each projection: a field as `.<name>: <type>`,
+///   with the name of the field of the type that the projection reads, or its
+///   index when that type is no struct, union or variant; each other projection
+///   as the compiler prints its element.
+/// - fails: the error of the compiler's printer.
+/// - panics: none.
+/// - executable: none — the text is the compiler's printing, which a predicate
+///   could only produce again.
+///
+/// # Adequacy
+/// - hypothesis: L3 — the base fixture reads a field whose index the head
+///   moves, and keeps its hash.
+/// - witness: `tests::ui_allocation_base`
+///
+/// # Cost
+/// - allocation: the text of the place in `out`, growth within the place
+#[expect(
+    clippy::use_debug,
+    reason = "the canonical text of a body is the compiler's Debug printing of its MIR; a local \
+              and each projection but a field print as the statements print them"
+)]
+fn write_named<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    body: &Body<'tcx>,
+    place: Place<'tcx>,
+    out: &mut String,
+) -> core::fmt::Result
+{
+    use core::fmt::Write as _;
+
+    let Place { local, .. } = place;
+    write!(out, "{local:?}")?;
+    for (base, element) in place.iter_projections() {
+        let ProjectionElem::Field(field, ty) = element
+        else {
+            write!(out, "{element:?}")?;
+            continue;
+        };
+        let read = base.ty(&body.local_decls, tcx);
+        let ty::Adt(adt, _) = *read.ty.kind()
+        else {
+            write!(out, ".{}: {ty}", field.as_u32())?;
+            continue;
+        };
+        let variant = if adt.is_enum() {
+            read.variant_index
+                .and_then(|variant| adt.variants().get(variant))
+        }
+        else {
+            Some(adt.non_enum_variant())
+        };
+        let name = variant
+            .and_then(|variant| variant.fields.get(field))
+            .map(|definition| definition.name);
+        match name {
+            Some(name) => write!(out, ".{name}: {ty}")?,
+            None => write!(out, ".{}: {ty}", field.as_u32())?,
+        }
+    }
+    Ok(())
+}
+
+/// A text to replace, and the text that takes its place.
+#[derive(Clone, Copy)]
+struct Replaced<'text>
+{
+    /// The text to replace.
+    from: &'text str,
+    /// The text that takes its place.
+    to: &'text str,
+}
+
+/// Replace each occurrence of `replaced.from` in `line`, through `spare`.
+///
+/// # Specification
+/// - ensures: `line` holds its text with each occurrence of `replaced.from`
+///   replaced by `replaced.to`; a line with no occurrence is unchanged, and
+///   `spare` holds no text that a caller reads.
+/// - panics: none.
+/// - executable: none — the outcome is the text of `line`, which a predicate
+///   could only compute again.
+///
+/// # Adequacy
+/// - hypothesis: L3 — the base fixture replaces a manifest directory and a
+///   place, and keeps the hash of each function that it does not change.
+/// - witness: `tests::ui_allocation_base`
+///
+/// # Cost
+/// - allocation: the replaced line in `spare`, growth within the line
+fn replace_all(
+    line: &mut String,
+    spare: &mut String,
+    replaced: Replaced<'_>,
+)
+{
+    if replaced.from.is_empty() || !line.contains(replaced.from) {
+        return;
+    }
+    spare.clear();
+    for (index, piece) in line.split(replaced.from).enumerate() {
+        if index > 0 {
+            spare.push_str(replaced.to);
+        }
+        spare.push_str(piece);
+    }
+    core::mem::swap(line, spare);
 }
 
 /// The definition path an item record and a clause record spell.
