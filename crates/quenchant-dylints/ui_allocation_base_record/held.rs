@@ -37,6 +37,7 @@ fn main()
     let mut commands = Vec::new();
     commanded(&mut commands);
     read(&mut values, &Pair::default());
+    carried(&mut values, &old_home::Carried::default());
 }
 
 fn located(directories: &mut Vec<&'static str>)
@@ -61,4 +62,24 @@ fn read(
 )
 {
     values.push(pair.second);
+}
+
+// `carried` reads the field `value` of `Carried`. The base declares `Carried`
+// in the module `old_home`, and the head in `new_home`, so the path that names
+// it moves and the hash of `carried` and of `main` does not.
+mod old_home
+{
+    #[derive(Default)]
+    pub struct Carried
+    {
+        pub value: u32,
+    }
+}
+
+fn carried(
+    values: &mut Vec<u32>,
+    carried: &old_home::Carried,
+)
+{
+    values.push(carried.value);
 }

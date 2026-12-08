@@ -2160,7 +2160,7 @@ std_container_crates = [1, "", "*"]
             writeln!(lines, "{value}").expect("a string takes each record");
         }
         assert_eq!(
-            hashed, 7,
+            hashed, 8,
             "each function of the fixture has a body hash: {text}"
         );
         std::fs::create_dir_all(&base).expect("the base directory can be made");
