@@ -1366,7 +1366,7 @@ fn item_record(
 /// The version of the canonical text of [`BodyHasher`]. A change of the text
 /// that an unchanged body prints raises it, so that no base of the earlier text
 /// reads as changed.
-const TEXT_VERSION: &str = "mir-text-4";
+const TEXT_VERSION: &str = "mir-text-5";
 
 /// The text that stands for the compiling crate's manifest directory in a
 /// body's text. A base builds in another directory than its head, so the path
@@ -1408,7 +1408,9 @@ pub fn body_scheme() -> String
 /// The text is the function's argument count, the type of each local, and
 /// each statement and terminator of each block. The closures that the
 /// function defines follow it. Paths print whole, each by its defining crate,
-/// so a crate's first `use` of a dependency keeps every hash. Each
+/// and the text then drops each crate and module segment of a path
+/// ([`drop_path_prefixes`]). So a crate's first `use` of a dependency, and a
+/// move of an item between modules or crates, keep every hash. Each
 /// allocation prints by its order of first use in the function, so no
 /// session's numbering enters the hash. The span that a closure's type prints
 /// after `@` is dropped. The compiling crate's manifest directory, which
@@ -1599,27 +1601,30 @@ impl<'tcx> BodyHasher<'tcx>
     }
 
     /// Hash the line of text, with each place of [`BodyHasher::places`] and
-    /// each manifest directory replaced, each allocation renumbered and each
-    /// span after `@` dropped.
+    /// each manifest directory replaced, each crate and module segment of a
+    /// path dropped, each allocation renumbered and each span after `@`
+    /// dropped.
     ///
     /// # Specification
     /// - ensures: the line enters `hasher` as written, then a line end, except
-    ///   in four forms. Each place of [`BodyHasher::places`], the longest
+    ///   in five forms. Each place of [`BodyHasher::places`], the longest
     ///   first, enters by its text with each field by its name. Each occurrence
     ///   of the compiling crate's manifest directory enters as
-    ///   [`MANIFEST_TOKEN`]. `alloc` followed by digits, at the start of a
-    ///   word, enters as `alloc` and the order of the number's first use in
-    ///   this function. An `@` enters alone, and the text after it up to the
-    ///   next `}` does not enter.
+    ///   [`MANIFEST_TOKEN`]. Each segment that [`drop_path_prefixes`] drops
+    ///   does not enter. `alloc` followed by digits, at the start of a word,
+    ///   enters as `alloc` and the order of the number's first use in this
+    ///   function. An `@` enters alone, and the text after it up to the next
+    ///   `}` does not enter.
     /// - panics: none.
     /// - executable: none — the outcome is the hasher's state, which a
     ///   predicate could only compute again.
     ///
     /// # Adequacy
     /// - hypothesis: L3 — the base fixture compiles under two values of `-C
-    ///   metadata` and of the manifest directory, and with a field before the
-    ///   field that a function reads; the evidence fixture's closure and
-    ///   constants hash the same across two runs.
+    ///   metadata` and of the manifest directory, with a field before the field
+    ///   that a function reads, and with a struct in another module; the
+    ///   evidence fixture's closure and constants hash the same across two
+    ///   runs.
     /// - witness: `tests::ui_evidence`
     /// - witness: `tests::ui_allocation_base`
     fn feed(
@@ -1639,6 +1644,7 @@ impl<'tcx> BodyHasher<'tcx>
                 to: MANIFEST_TOKEN,
             });
         }
+        drop_path_prefixes(&mut self.line, &mut self.replaced);
         let mut rest = self.line.as_str();
         while let Some(at) = rest.find(['@', 'a']) {
             let (head, tail) = rest.split_at(at);
@@ -1826,6 +1832,68 @@ fn replace_all(
         }
         spare.push_str(piece);
     }
+    core::mem::swap(line, spare);
+}
+
+/// Drop each segment of a path in `line` that names a crate or a module,
+/// through `spare`.
+///
+/// A segment drops when it starts with a lowercase letter or `_` at a token
+/// boundary, and `::` and a further named segment follow it. So
+/// `alloc::vec::Vec::<T>::push` reads `Vec::<T>::push`, and `model::Pbg` and
+/// `gandr_surface_grammar_model::model::Pbg` both read `Pbg`. A segment that a
+/// turbofish or a closure follows stays, so `size_of::<T>` keeps the name of
+/// its function.
+///
+/// # Specification
+/// - ensures: `line` holds its text with each such segment and its `::`
+///   removed, and every other character in order; `spare` holds no text that a
+///   caller reads.
+/// - panics: none.
+/// - executable: none — the outcome is the text of `line`, which a predicate
+///   could only compute again.
+///
+/// # Adequacy
+/// - hypothesis: L3 — the base fixture moves a struct between two modules, and
+///   the function that reads it keeps the hash of its base record.
+/// - witness: `tests::ui_allocation_base`
+///
+/// # Cost
+/// - allocation: the line in `spare`, growth within the line
+fn drop_path_prefixes(
+    line: &mut String,
+    spare: &mut String,
+)
+{
+    spare.clear();
+    let mut rest = line.as_str();
+    while let Some(start) =
+        rest.find(|character: char| character.is_ascii_lowercase() || character == '_')
+    {
+        let (head, tail) = rest.split_at(start);
+        let boundary =
+            !head.ends_with(|character: char| character.is_alphanumeric() || character == '_');
+        let length = tail
+            .find(|character: char| !(character.is_ascii_alphanumeric() || character == '_'))
+            .unwrap_or(tail.len());
+        let (segment, after) = tail.split_at(length);
+        spare.push_str(head);
+        match after.strip_prefix("::") {
+            Some(next)
+                if boundary
+                    && next.starts_with(|character: char| {
+                        character.is_ascii_alphabetic() || character == '_'
+                    }) =>
+            {
+                rest = next;
+            },
+            _ => {
+                spare.push_str(segment);
+                rest = after;
+            },
+        }
+    }
+    spare.push_str(rest);
     core::mem::swap(line, spare);
 }
 
