@@ -33,6 +33,9 @@
 
 use alloc::collections::BTreeMap;
 use alloc::collections::BTreeSet;
+use core::num::NonZero;
+use core::sync::atomic::AtomicUsize;
+use core::sync::atomic::Ordering;
 use std::collections::HashMap;
 use std::path::Path;
 use std::path::PathBuf;
@@ -352,13 +355,6 @@ fn tail(path: ItemPath<'_>) -> ItemPath<'_>
 ///   executable edges; a malformed record is refused, not skipped.
 /// - witness: `gates::obligations::the_fixture_names_its_clause_items_and_nothing_else`
 /// - witness: `gates::obligations::a_malformed_record_is_an_operational_error`
-#[cfg_attr(
-    dylint_lib = "quenchant_dylints",
-    expect(
-        clone_in_loop,
-        reason = "each edge owns its names; gandr-lang/gandr#7673 shares them"
-    )
-)]
 #[inline]
 #[spec(ensures: |ref output| output.as_ref().is_ok_and(|graph| graph.edges.iter().all(|edge| edge.naming == Naming::Executable)) || matches!(output, &Err(GateError::Io { .. } | GateError::Parse { .. })))]
 pub fn read_records(
@@ -366,51 +362,166 @@ pub fn read_records(
     root: &Path,
 ) -> Result<Graph, GateError>
 {
+    let files = files_with_extension(directory, FileExtension("jsonl"))?;
     let mut graph = Graph::default();
-    for path in files_with_extension(directory, FileExtension("jsonl"))? {
-        let text = std::fs::read_to_string(&path)
-            .map_err(|error| GateError::io(&path, ErrorMessage::from(&error.to_string())))?;
-        for line in text.lines().filter(|line| !line.trim().is_empty()) {
-            let record: serde_json::Value = serde_json::from_str(line)
-                .map_err(|error| GateError::parse(&path, ErrorMessage::from(&error.to_string())))?;
-            match record.get("record").and_then(serde_json::Value::as_str) {
-                Some("item") => {
-                    let item = item_from_record(&record, root)
-                        .map_err(|message| GateError::parse(&path, ErrorMessage::from(&message)))?;
-                    graph.items.entry(item.path.clone()).or_insert(item);
-                },
-                Some("clause") => {
-                    let (Some(specification), Some(clause), Some(names)) = (
-                        record.get("item").and_then(serde_json::Value::as_str),
-                        record.get("clause").and_then(serde_json::Value::as_str),
-                        record.get("names").and_then(serde_json::Value::as_array),
-                    )
-                    else {
-                        return Err(GateError::parse(
-                            &path,
-                            "a clause record needs `item`, `clause` and `names`".into(),
-                        ));
-                    };
-                    for name in names.iter().filter_map(serde_json::Value::as_str) {
-                        graph.edges.insert(Edge {
-                            specification: specification.to_owned(),
-                            clause: clause.to_owned(),
-                            naming: Naming::Executable,
-                            target: name.to_owned(),
-                        });
-                    }
-                },
-                Some("use") => {},
-                _ => {
-                    return Err(GateError::parse(
-                        &path,
-                        "a record is not an `item`, a `clause` or a `use` record".into(),
-                    ));
-                },
-            }
+    for read in each_file(&files, |path| records_of(path, root)) {
+        let (items, edges) = read?;
+        for item in items {
+            graph.items.entry(item.path.clone()).or_insert(item);
         }
+        graph.edges.extend(edges);
     }
     Ok(graph)
+}
+
+/// The records of one file of the policy library: its items and the
+/// executable edges of its clauses, in the order of its lines.
+///
+/// # Specification
+/// - ensures: as [`read_records`] for the one file `path`, with each item in
+///   the order of its line.
+/// - fails: [`GateError::Io`] when the file cannot be read,
+///   [`GateError::Parse`] when a line is not a record.
+/// - panics: none.
+/// - executable: none — the outcome is the records of a file.
+///
+/// # Errors
+/// As `fails` lists.
+///
+/// # Adequacy
+/// - hypothesis: L3 — the fixture's pinned records produce exactly its
+///   executable edges; a malformed record is refused, not skipped.
+/// - witness: `gates::obligations::the_fixture_names_its_clause_items_and_nothing_else`
+/// - witness: `gates::obligations::a_malformed_record_is_an_operational_error`
+///
+/// # Cost
+/// - allocation: the text of the file, and the items and the edges of its
+///   records, growth within the file
+#[cfg_attr(
+    dylint_lib = "quenchant_dylints",
+    expect(
+        clone_in_loop,
+        reason = "each edge owns its names; gandr-lang/gandr#7673 shares them"
+    )
+)]
+fn records_of(
+    path: &Path,
+    root: &Path,
+) -> Result<(Vec<Item>, Vec<Edge>), GateError>
+{
+    let text = std::fs::read_to_string(path)
+        .map_err(|error| GateError::io(path, ErrorMessage::from(&error.to_string())))?;
+    let mut items = Vec::new();
+    let mut edges = Vec::new();
+    for line in text.lines().filter(|line| !line.trim().is_empty()) {
+        let record: serde_json::Value = serde_json::from_str(line)
+            .map_err(|error| GateError::parse(path, ErrorMessage::from(&error.to_string())))?;
+        match record.get("record").and_then(serde_json::Value::as_str) {
+            Some("item") => {
+                items.push(
+                    item_from_record(&record, root)
+                        .map_err(|message| GateError::parse(path, ErrorMessage::from(&message)))?,
+                );
+            },
+            Some("clause") => {
+                let (Some(specification), Some(clause), Some(names)) = (
+                    record.get("item").and_then(serde_json::Value::as_str),
+                    record.get("clause").and_then(serde_json::Value::as_str),
+                    record.get("names").and_then(serde_json::Value::as_array),
+                )
+                else {
+                    return Err(GateError::parse(
+                        path,
+                        "a clause record needs `item`, `clause` and `names`".into(),
+                    ));
+                };
+                for name in names.iter().filter_map(serde_json::Value::as_str) {
+                    edges.push(Edge {
+                        specification: specification.to_owned(),
+                        clause: clause.to_owned(),
+                        naming: Naming::Executable,
+                        target: name.to_owned(),
+                    });
+                }
+            },
+            Some("use") => {},
+            _ => {
+                return Err(GateError::parse(
+                    path,
+                    "a record is not an `item`, a `clause` or a `use` record".into(),
+                ));
+            },
+        }
+    }
+    Ok((items, edges))
+}
+
+/// The most workers of [`each_file`]. Each worker holds the parse of one file,
+/// so the peak of the memory follows the count of the workers.
+const WIDEST: usize = 8;
+
+/// The result of `work` for each file of `files`, in the order of `files`.
+/// The files share at most [`WIDEST`] cores of the host.
+///
+/// # Specification
+/// - ensures: one result for each file, the result of `work` for the file at
+///   the same index of `files`.
+/// - panics: when `work` panics.
+/// - executable: none — the outcome is the results of `work`.
+///
+/// # Adequacy
+/// - hypothesis: L3 — the records and the rustdoc files of the fixtures give
+///   the edges of a read of one file after the next.
+/// - witness: `gates::obligations::the_fixture_names_its_clause_items_and_nothing_else`
+/// - witness: `gates::obligations::the_tag_table_replay_lists_both_preconditions`
+/// - witness: `evidence::tests::each_file_gives_its_results_in_the_order_of_the_files`
+///
+/// # Cost
+/// - allocation: one thread for each core up to [`WIDEST`] and to the count of
+///   `files`, and the results, growth within `files`
+fn each_file<Work, Output>(
+    files: &[PathBuf],
+    work: Work,
+) -> Vec<Output>
+where
+    Work: Fn(&Path) -> Output + Sync,
+    Output: Send,
+{
+    let width = std::thread::available_parallelism()
+        .map_or(1, NonZero::get)
+        .min(WIDEST)
+        .min(files.len());
+    let next = AtomicUsize::new(0);
+    let mut results: Vec<Option<Output>> =
+        core::iter::repeat_with(|| None).take(files.len()).collect();
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = core::iter::repeat_with(|| {
+            scope.spawn(|| {
+                let mut done = Vec::new();
+                loop {
+                    let at = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(file) = files.get(at)
+                    else {
+                        break done;
+                    };
+                    done.push((at, work(file)));
+                }
+            })
+        })
+        .take(width)
+        .collect();
+        for worker in workers {
+            let done = worker
+                .join()
+                .unwrap_or_else(|payload| std::panic::resume_unwind(payload));
+            for (at, output) in done {
+                if let Some(slot) = results.get_mut(at) {
+                    *slot = Some(output);
+                }
+            }
+        }
+    });
+    results.into_iter().flatten().collect()
 }
 
 /// Build one item from its record.
@@ -516,13 +627,6 @@ fn item_from_record(
 /// - hypothesis: L3 — the fixture's prose clause links one item, its summary
 ///   and adequacy sections link others; only the clause's link becomes an edge.
 /// - witness: `gates::obligations::the_fixture_names_its_clause_items_and_nothing_else`
-#[cfg_attr(
-    dylint_lib = "quenchant_dylints",
-    expect(
-        clone_in_loop,
-        reason = "each edge owns its names; gandr-lang/gandr#7673 shares them"
-    )
-)]
 #[inline]
 pub fn read_prose(
     graph: &mut Graph,
@@ -530,118 +634,163 @@ pub fn read_prose(
     root: &Path,
 ) -> Result<(), GateError>
 {
+    let files = files_with_extension(directory, FileExtension("json"))?;
     let Graph {
         ref items,
         ref mut edges,
         ref mut prose_clauses,
     } = *graph;
     let lookup = Lookup::new(items);
-    let mut sources: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let recorded: BTreeSet<String> = items
         .keys()
         .filter_map(|path| path.trim_start_matches('<').split("::").next())
         .map(str::to_owned)
         .collect();
-    for path in files_with_extension(directory, FileExtension("json"))? {
-        let text = std::fs::read_to_string(&path)
-            .map_err(|error| GateError::io(&path, ErrorMessage::from(&error.to_string())))?;
-        let document: serde_json::Value = serde_json::from_str(&text)
-            .map_err(|error| GateError::parse(&path, ErrorMessage::from(&error.to_string())))?;
-        let (Some(index), Some(paths)) = (
-            document.get("index").and_then(serde_json::Value::as_object),
-            document.get("paths").and_then(serde_json::Value::as_object),
-        )
-        else {
-            return Err(GateError::parse(
-                &path,
-                "rustdoc JSON needs an `index` and a `paths` table".into(),
-            ));
-        };
-        let outside = document
-            .get("external_crates")
+    for read in each_file(&files, |path| prose_of(path, (&lookup, &recorded), root)) {
+        for (edge, lines) in read? {
+            prose_clauses.insert((edge.specification.clone(), edge.clause.clone()), lines);
+            edges.insert(edge);
+        }
+    }
+    Ok(())
+}
+
+/// The prose edges of one rustdoc file, each with the lines of its clause, in
+/// the order of the entries of the file and of their links.
+///
+/// # Specification
+/// - requires: `lookup` indexes the records of the workspace revision that the
+///   file describes, `recorded` holds the crate of each recorded path, and
+///   `root` is the root of that workspace.
+/// - ensures: as [`read_prose`] for the one file `path`, in the order in which
+///   [`read_prose`] adds the edges.
+/// - fails: [`GateError::Io`] when a file cannot be read and
+///   [`GateError::Parse`] when `path` is not rustdoc JSON.
+/// - panics: none.
+/// - executable: none — the outcome joins the file to the records.
+///
+/// # Errors
+/// As `fails` lists.
+///
+/// # Adequacy
+/// - hypothesis: L3 — the fixture's prose clause links one item, its summary
+///   and adequacy sections link others; only the clause's link becomes an edge.
+/// - witness: `gates::obligations::the_fixture_names_its_clause_items_and_nothing_else`
+///
+/// # Cost
+/// - allocation: the text and the parse of the file, the lines of each source
+///   that it reads, and the edges, growth within the file
+#[cfg_attr(
+    dylint_lib = "quenchant_dylints",
+    expect(
+        clone_in_loop,
+        reason = "each edge owns its names; gandr-lang/gandr#7673 shares them"
+    )
+)]
+fn prose_of(
+    path: &Path,
+    (lookup, recorded): (&Lookup<'_>, &BTreeSet<String>),
+    root: &Path,
+) -> Result<Vec<(Edge, LineSpan)>, GateError>
+{
+    let text = std::fs::read_to_string(path)
+        .map_err(|error| GateError::io(path, ErrorMessage::from(&error.to_string())))?;
+    let document: serde_json::Value = serde_json::from_str(&text)
+        .map_err(|error| GateError::parse(path, ErrorMessage::from(&error.to_string())))?;
+    let (Some(index), Some(paths)) = (
+        document.get("index").and_then(serde_json::Value::as_object),
+        document.get("paths").and_then(serde_json::Value::as_object),
+    )
+    else {
+        return Err(GateError::parse(
+            path,
+            "rustdoc JSON needs an `index` and a `paths` table".into(),
+        ));
+    };
+    let outside = document
+        .get("external_crates")
+        .and_then(serde_json::Value::as_object)
+        .map_or_default(|crates| {
+            crates
+                .iter()
+                .filter(|&(_, krate)| {
+                    krate
+                        .get("name")
+                        .and_then(serde_json::Value::as_str)
+                        .is_none_or(|name| !recorded.contains(name))
+                })
+                .map(|(id, _)| id.clone())
+                .collect()
+        });
+    let tables = RustdocTables {
+        index,
+        paths,
+        outside,
+    };
+    let mut sources: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+    let mut found_edges = Vec::new();
+    for entry in index.values() {
+        let Some(links) = entry
+            .get("links")
             .and_then(serde_json::Value::as_object)
-            .map_or_default(|crates| {
-                crates
-                    .iter()
-                    .filter(|&(_, krate)| {
-                        krate
-                            .get("name")
-                            .and_then(serde_json::Value::as_str)
-                            .is_none_or(|name| !recorded.contains(name))
-                    })
-                    .map(|(id, _)| id.clone())
-                    .collect()
-            });
-        let tables = RustdocTables {
-            index,
-            paths,
-            outside,
+            .filter(|links| !links.is_empty())
+        else {
+            continue;
         };
-        for entry in index.values() {
-            let Some(links) = entry
-                .get("links")
-                .and_then(serde_json::Value::as_object)
-                .filter(|links| !links.is_empty())
+        let Maybe::Present(found) = rustdoc_position(entry, root)
+        else {
+            continue;
+        };
+        let Maybe::Present(specification) = lookup.item_at(&found)
+        else {
+            continue;
+        };
+        let Some(item) = lookup.items.get(specification.0)
+        else {
+            continue;
+        };
+        let Maybe::Present(docs) = item.docs
+        else {
+            continue;
+        };
+        if !sources.contains_key(item.position.file.as_str()) {
+            let file = root.join(&item.position.file);
+            let source = std::fs::read_to_string(&file)
+                .map_err(|error| GateError::io(&file, ErrorMessage::from(&error.to_string())))?;
+            sources.insert(
+                item.position.file.as_str(),
+                source.lines().map(str::to_owned).collect(),
+            );
+        }
+        let lines = sources
+            .get(item.position.file.as_str())
+            .map_or_default(|source| documentation_lines(source, docs));
+        for link in clause_links(&lines) {
+            let Some(target) = links.get(&link.destination)
             else {
                 continue;
             };
-            let Maybe::Present(found) = rustdoc_position(entry, root)
-            else {
-                continue;
-            };
-            let Maybe::Present(specification) = lookup.item_at(&found)
-            else {
-                continue;
-            };
-            let Some(item) = items.get(specification.0)
-            else {
-                continue;
-            };
-            let Maybe::Present(docs) = item.docs
-            else {
-                continue;
-            };
-            if !sources.contains_key(&item.position.file) {
-                let file = root.join(&item.position.file);
-                let source = std::fs::read_to_string(&file).map_err(|error| {
-                    GateError::io(&file, ErrorMessage::from(&error.to_string()))
-                })?;
-                sources.insert(
-                    item.position.file.clone(),
-                    source.lines().map(str::to_owned).collect(),
-                );
-            }
-            let lines = sources
-                .get(&item.position.file)
-                .map_or_default(|source| documentation_lines(source, docs));
-            for link in clause_links(&lines) {
-                let Some(target) = links.get(&link.destination)
-                else {
-                    continue;
-                };
-                let targets = link_targets(
-                    &lookup,
-                    &tables,
-                    target,
-                    DocText::from(&link.destination),
-                    root,
-                );
-                for resolved in targets {
-                    edges.insert(Edge {
+            let targets = link_targets(
+                lookup,
+                &tables,
+                target,
+                DocText::from(&link.destination),
+                root,
+            );
+            for resolved in targets {
+                found_edges.push((
+                    Edge {
                         specification: specification.0.to_owned(),
                         clause: link.clause.clone(),
                         naming: Naming::Prose,
                         target: resolved,
-                    });
-                    prose_clauses.insert(
-                        (specification.0.to_owned(), link.clause.clone()),
-                        link.lines,
-                    );
-                }
+                    },
+                    link.lines,
+                ));
             }
         }
     }
-    Ok(())
+    Ok(found_edges)
 }
 
 /// The tables of one crate's rustdoc JSON that resolve a link.
@@ -1160,5 +1309,29 @@ mod tests
             };
             assert_eq!(looked, scanned, "the item at line {line}");
         }
+    }
+
+    #[test]
+    fn each_file_gives_its_results_in_the_order_of_the_files()
+    {
+        assert!(
+            each_file(&[], |_| 0_u8).is_empty(),
+            "no file gives no result"
+        );
+        let files: Vec<PathBuf> = (0_u32 .. 1000)
+            .map(|at| PathBuf::from(at.to_string()))
+            .collect();
+        let named = each_file(&files, |file| {
+            // A file of a low number takes more work, so the workers end out of
+            // order.
+            let rounds: u32 = file
+                .to_str()
+                .and_then(|name| name.parse().ok())
+                .map_or(0, |at: u32| 1000_u32.saturating_sub(at));
+            let spun = (0 .. rounds).fold(0_u64, |sum, round| sum.wrapping_add(u64::from(round)));
+            (file.to_owned(), core::hint::black_box(spun))
+        });
+        let paths: Vec<PathBuf> = named.into_iter().map(|(path, _)| path).collect();
+        assert_eq!(paths, files, "each result stands at the index of its file");
     }
 }
