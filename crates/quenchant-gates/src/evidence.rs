@@ -33,6 +33,7 @@
 
 use alloc::collections::BTreeMap;
 use alloc::collections::BTreeSet;
+use std::collections::HashMap;
 use std::path::Path;
 use std::path::PathBuf;
 
@@ -52,6 +53,7 @@ use crate::semantic::Contains;
 use crate::semantic::DocText;
 use crate::semantic::ErrorMessage;
 use crate::semantic::FileExtension;
+use crate::semantic::ItemPath;
 use crate::semantic::LineNumber;
 use crate::semantic::SourceText;
 
@@ -207,36 +209,122 @@ pub struct DocumentationLine
     pub text: String,
 }
 
-impl Graph
+/// The items of a graph by the position where each starts and by the tail of
+/// each path, so that a join reads no item that it does not name.
+struct Lookup<'items>
 {
+    /// Every indexed item, by path.
+    items: &'items BTreeMap<String, Item>,
+    /// The first path, in path order, of the items that start at each
+    /// position.
+    starts: HashMap<&'items Position, &'items str>,
+    /// The paths, in path order, by the text after the last `:` of each.
+    tails: HashMap<&'items str, Vec<&'items str>>,
+}
+
+impl<'items> Lookup<'items>
+{
+    /// The lookup of `items`.
+    ///
+    /// # Specification
+    /// - ensures: `starts` maps each position of an item to the first path in
+    ///   path order of the items at that position, and `tails` maps each
+    ///   [`tail`] of a path to the paths with that tail, in path order.
+    /// - panics: none.
+    /// - executable: none — the outcome is two maps that a predicate would
+    ///   build again.
+    ///
+    /// # Adequacy
+    /// - hypothesis: L3 — a lookup over paths that share a position and a tail
+    ///   gives the first path at the position and each path that ends with a
+    ///   suffix, as a scan of each path gives them.
+    /// - witness: `evidence::tests::the_lookup_gives_what_a_scan_of_each_item_gives`
+    ///
+    /// # Cost
+    /// - allocation: one entry for each item in each map, growth within the
+    ///   items
+    fn new(items: &'items BTreeMap<String, Item>) -> Self
+    {
+        let mut starts: HashMap<&Position, &str> = HashMap::with_capacity(items.len());
+        let mut tails: HashMap<&str, Vec<&str>> = HashMap::new();
+        for (path, item) in items {
+            starts.entry(&item.position).or_insert(path.as_str());
+            tails
+                .entry(tail(ItemPath::from(path)).0)
+                .or_default()
+                .push(path.as_str());
+        }
+        Self {
+            items,
+            starts,
+            tails,
+        }
+    }
+
     /// The item whose definition starts at a source position.
     ///
     /// # Specification
-    /// - ensures: `Present` with the path of the item recorded at `position`;
-    ///   `Absent(Unindexed::NoItem)` when none is.
+    /// - ensures: `Present` with the first path, in path order, of the items
+    ///   recorded at `position`; `Absent(Unindexed::NoItem)` when none is.
     /// - panics: none.
     ///
     /// # Adequacy
     /// - hypothesis: L3 — the fixture's rustdoc items join to their records
-    ///   only through their position; the expected prose edges appear.
+    ///   only through their position; the expected prose edges appear. Two
+    ///   items at one position give the first in path order.
     /// - witness: `gates::obligations::the_fixture_names_its_clause_items_and_nothing_else`
-    #[inline]
+    /// - witness: `evidence::tests::the_lookup_gives_what_a_scan_of_each_item_gives`
     #[spec(ensures: |ref output| match *output {
-        Maybe::Present(ref path) => self.items.get(path).is_some_and(|item| item.position == *position),
+        Maybe::Present(path) => self.items.get(path.0).is_some_and(|item| item.position == *position),
         Maybe::Absent(_) => true,
     })]
-    pub fn item_at(
+    fn item_at(
         &self,
         position: &Position,
-    ) -> Maybe<String, position::Unindexed>
+    ) -> Maybe<ItemPath<'items>, position::Unindexed>
     {
-        self.items
-            .values()
-            .find(|item| item.position == *position)
-            .map_or(Maybe::Absent(position::Unindexed::NoItem), |item| {
-                Maybe::Present(item.path.clone())
+        self.starts
+            .get(position)
+            .map_or(Maybe::Absent(position::Unindexed::NoItem), |&path| {
+                Maybe::Present(ItemPath(path))
             })
     }
+
+    /// The paths that end with `suffix`, in path order.
+    ///
+    /// # Specification
+    /// - requires: `suffix` holds a `:`.
+    /// - ensures: each path of the items that ends with `suffix`, as a scan of
+    ///   each path in path order gives them. A path that ends with `suffix` has
+    ///   the [`tail`] of `suffix`, because its last `:` lies in `suffix`.
+    /// - panics: none.
+    /// - executable: none — the outcome is an iterator.
+    ///
+    /// # Adequacy
+    /// - hypothesis: L3 — suffixes of one segment, of two segments, of a
+    ///   qualified path and of a run of three colons give the paths of a scan.
+    /// - witness: `evidence::tests::the_lookup_gives_what_a_scan_of_each_item_gives`
+    fn ending<'suffix>(
+        &self,
+        suffix: ItemPath<'suffix>,
+    ) -> impl Iterator<Item = ItemPath<'items>> + use<'_, 'items, 'suffix>
+    {
+        self.tails
+            .get(tail(suffix).0)
+            .map_or(&[][..], Vec::as_slice)
+            .iter()
+            .filter(move |path| path.ends_with(suffix.0))
+            .map(|&path| ItemPath(path))
+    }
+}
+
+/// The text of `path` after its last `:`, or all of `path` with no `:`.
+///
+/// # Specification
+/// trivial.
+fn tail(path: ItemPath<'_>) -> ItemPath<'_>
+{
+    ItemPath(path.0.rsplit(':').next().unwrap_or(path.0))
 }
 
 /// Read the policy library's records into a graph of items and executable
@@ -442,9 +530,14 @@ pub fn read_prose(
     root: &Path,
 ) -> Result<(), GateError>
 {
+    let Graph {
+        ref items,
+        ref mut edges,
+        ref mut prose_clauses,
+    } = *graph;
+    let lookup = Lookup::new(items);
     let mut sources: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let recorded: BTreeSet<String> = graph
-        .items
+    let recorded: BTreeSet<String> = items
         .keys()
         .filter_map(|path| path.trim_start_matches('<').split("::").next())
         .map(str::to_owned)
@@ -496,11 +589,11 @@ pub fn read_prose(
             else {
                 continue;
             };
-            let Maybe::Present(specification) = graph.item_at(&found)
+            let Maybe::Present(specification) = lookup.item_at(&found)
             else {
                 continue;
             };
-            let Some(item) = graph.items.get(&specification).cloned()
+            let Some(item) = items.get(specification.0)
             else {
                 continue;
             };
@@ -527,22 +620,23 @@ pub fn read_prose(
                     continue;
                 };
                 let targets = link_targets(
-                    graph,
+                    &lookup,
                     &tables,
                     target,
                     DocText::from(&link.destination),
                     root,
                 );
                 for resolved in targets {
-                    graph.edges.insert(Edge {
-                        specification: specification.clone(),
+                    edges.insert(Edge {
+                        specification: specification.0.to_owned(),
                         clause: link.clause.clone(),
                         naming: Naming::Prose,
                         target: resolved,
                     });
-                    graph
-                        .prose_clauses
-                        .insert((specification.clone(), link.clause.clone()), link.lines);
+                    prose_clauses.insert(
+                        (specification.0.to_owned(), link.clause.clone()),
+                        link.lines,
+                    );
                 }
             }
         }
@@ -592,7 +686,7 @@ struct RustdocTables<'json>
 /// - witness: `gates::obligations::the_tag_table_replay_lists_both_preconditions`
 /// - witness: `gates::obligations::a_link_to_a_foreign_item_names_no_workspace_item`
 fn link_targets(
-    graph: &Graph,
+    lookup: &Lookup<'_>,
     tables: &RustdocTables<'_>,
     target: &serde_json::Value,
     written: DocText<'_>,
@@ -605,8 +699,8 @@ fn link_targets(
     if let Some(local) = tables.index.get(&id)
         && let Maybe::Present(found) = rustdoc_position(local, root)
     {
-        return match graph.item_at(&found) {
-            Maybe::Present(path) => BTreeSet::from([path]),
+        return match lookup.item_at(&found) {
+            Maybe::Present(path) => BTreeSet::from([path.0.to_owned()]),
             Maybe::Absent(_) => BTreeSet::new(),
         };
     }
@@ -624,7 +718,7 @@ fn link_targets(
             .filter_map(serde_json::Value::as_str)
             .collect();
         let path = segments.join("::");
-        if graph.items.contains_key(&path) {
+        if lookup.items.contains_key(&path) {
             return BTreeSet::from([path]);
         }
         let (Some(krate), Some(last)) = (segments.first(), segments.last())
@@ -633,11 +727,10 @@ fn link_targets(
         };
         let prefix = format!("{krate}::");
         let suffix = format!("::{last}");
-        return graph
-            .items
-            .keys()
-            .filter(|candidate| candidate.starts_with(&prefix) && candidate.ends_with(&suffix))
-            .cloned()
+        return lookup
+            .ending(ItemPath(&suffix))
+            .filter(|candidate| candidate.0.starts_with(&prefix))
+            .map(|candidate| candidate.0.to_owned())
             .collect();
     }
     let unquoted = written.0.trim_matches('`');
@@ -650,11 +743,9 @@ fn link_targets(
         return BTreeSet::new();
     }
     let suffix = format!("::{spelled}");
-    graph
-        .items
-        .keys()
-        .filter(|candidate| candidate.ends_with(&suffix))
-        .cloned()
+    lookup
+        .ending(ItemPath(&suffix))
+        .map(|path| path.0.to_owned())
         .collect()
 }
 
@@ -993,4 +1084,81 @@ pub fn witnesses_in(
         .filter(|claim| docs.contains(claim.line).0)
         .map(|claim| claim.witness)
         .collect())
+}
+
+#[cfg(test)]
+mod tests
+{
+    use super::*;
+
+    /// An item at `path` that starts at `line` of `lib.rs`.
+    ///
+    /// # Specification
+    /// trivial.
+    fn item(
+        path: ItemPath<'_>,
+        line: LineNumber,
+    ) -> (String, Item)
+    {
+        (path.0.to_owned(), Item {
+            path: path.0.to_owned(),
+            position: Position {
+                file: "lib.rs".to_owned(),
+                line,
+                column: ColumnNumber(1),
+            },
+            extent: LineSpan {
+                first: line,
+                last: line,
+            },
+            docs: Maybe::Absent(documentation::Undocumented::NoDocumentation),
+            revision: "0".to_owned(),
+        })
+    }
+
+    #[test]
+    fn the_lookup_gives_what_a_scan_of_each_item_gives()
+    {
+        let items: BTreeMap<String, Item> = [
+            ("a::b::c", 1),
+            ("a::bc", 2),
+            ("x::c", 3),
+            ("<a::T as b::U>::c", 4),
+            ("a:::c", 5),
+            ("c", 6),
+            ("b::later", 7),
+            ("b::earlier", 7),
+        ]
+        .into_iter()
+        .map(|(path, line)| item(ItemPath(path), LineNumber(line)))
+        .collect();
+        let lookup = Lookup::new(&items);
+        for suffix in [
+            "::c", "::b::c", "::U>::c", ":::c", "::bc", "::later", "::d", "::",
+        ] {
+            let scanned: Vec<&str> = items
+                .keys()
+                .map(String::as_str)
+                .filter(|path| path.ends_with(suffix))
+                .collect();
+            let looked: Vec<&str> = lookup.ending(ItemPath(suffix)).map(|path| path.0).collect();
+            assert_eq!(looked, scanned, "the paths that end with {suffix:?}");
+        }
+        for line in 1 ..= 8 {
+            let position = Position {
+                file: "lib.rs".to_owned(),
+                line: LineNumber(line),
+                column: ColumnNumber(1),
+            };
+            let scanned = items
+                .values()
+                .find(|item| item.position == position)
+                .map(|item| item.path.as_str());
+            let looked = match lookup.item_at(&position) {
+                Maybe::Present(path) => Some(path.0),
+                Maybe::Absent(_) => None,
+            };
+            assert_eq!(looked, scanned, "the item at line {line}");
+        }
+    }
 }

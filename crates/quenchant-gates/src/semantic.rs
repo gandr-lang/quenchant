@@ -208,3 +208,8 @@ semantic_borrowed_str!(
     /// request itself, such as `kind:performance`.
     struct IssueLabel;
 );
+semantic_borrowed_str!(
+    /// An item's definition path as the policy library records it, or the
+    /// end of one that a lookup matches.
+    struct ItemPath;
+);
