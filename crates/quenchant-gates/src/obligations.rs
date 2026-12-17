@@ -15,6 +15,15 @@
 //! when it changed itself. Only named dependencies count, never the call
 //! graph: an item reached only through a body is not an obligation.
 //!
+//! **Reach.** A test can break where no specification names the change: a
+//! test of a dependent asserts what the changed crate gives, through a
+//! chain of calls. The `use` records state what each body and
+//! signature name, so the selection also runs each test whose body reaches a
+//! changed item through them ([`reached`]). The reach obliges no clause; it
+//! selects tests. A call through a function pointer or a trait object names
+//! no implementation, and a test that reads a file names no code that the
+//! file feeds, so the reach does not see them.
+//!
 //! # Boundaries
 //!
 //! **Early cutoff.** Obligations are one hop from the changed items. A
@@ -83,6 +92,7 @@ use crate::hotpath::Unreported;
 use crate::hotpath::Verdict;
 use crate::hotpath::hotpath_verdict;
 use crate::hotpath::verdict_lines;
+use crate::inventory::Member;
 use crate::inventory::Workspace;
 use crate::semantic::CommandLine;
 use crate::semantic::Contains;
@@ -94,6 +104,7 @@ use crate::semantic::GitRevision;
 use crate::semantic::InShape;
 use crate::semantic::IntegrationTarget;
 use crate::semantic::IssueLabel;
+use crate::semantic::ItemPath;
 use crate::semantic::LineNumber;
 use crate::semantic::SourceText;
 use crate::semantic::Unsettled;
@@ -147,9 +158,10 @@ pub struct Inputs<'input>
 /// - ensures: the report's changed items are [`changed_items`] of the diff
 ///   against `inputs.base`; its obligations are [`obligations`] over the graph
 ///   of records and prose links with the acknowledgements the previous comment
-///   carries; its reruns are [`reruns`] of those; its assessment is
-///   [`lint_assessment`] of `inputs.labels` over `inputs.body`, and its hotpath
-///   verdict [`hotpath_verdict`] of `inputs.hotpath` over it.
+///   carries; its reruns are [`reruns`] of those, and its reached tests are
+///   [`reached`] of its changed items; its assessment is [`lint_assessment`] of
+///   `inputs.labels` over `inputs.body`, and its hotpath verdict
+///   [`hotpath_verdict`] of `inputs.hotpath` over it.
 /// - fails: [`GateError::Tool`] when the workspace or the diff cannot be read,
 ///   [`GateError::Io`] or [`GateError::Parse`] when the records, the rustdoc
 ///   output or a source cannot.
@@ -180,10 +192,12 @@ pub fn run(inputs: &Inputs<'_>) -> Result<Report, GateError>
         obligations: obligations(&graph, &changed, &changes, &acknowledged),
         changed,
         reruns: BTreeSet::new(),
+        reached: BTreeSet::new(),
         assessment: lint_assessment(inputs.labels, inputs.body),
         hotpath: hotpath_verdict(inputs.hotpath, inputs.body),
     };
     report.reruns = reruns(&graph, &workspace, &root, &report)?;
+    report.reached = reached(&graph, &workspace, &root, &report.changed);
     Ok(report)
 }
 
@@ -276,6 +290,9 @@ pub struct Report
     pub obligations: Vec<Obligation>,
     /// The witnesses to rerun.
     pub reruns: BTreeSet<Rerun>,
+    /// The tests whose bodies reach a changed item through the `use` records,
+    /// each with the changed item that it reaches in its `specification`.
+    pub reached: BTreeSet<Rerun>,
     /// Whether the change owes a lint assessment, and how it stands.
     pub assessment: Assessment,
     /// Whether the change owes a hotpath verdict, and how it stands.
@@ -750,11 +767,7 @@ pub fn reruns(
             continue;
         };
         let file = root.join(&item.position.file);
-        let Some(member) = workspace
-            .members
-            .iter()
-            .filter(|member| file.starts_with(&member.directory))
-            .max_by_key(|member| member.directory.components().count())
+        let Some(member) = owner(workspace, &file)
         else {
             continue;
         };
@@ -783,48 +796,171 @@ pub fn reruns(
     Ok(found)
 }
 
-/// The `cargo nextest run` arguments that run exactly the report's witnesses.
+/// The member of `workspace` whose directory holds `file`, the deepest one.
 ///
 /// # Specification
-/// - ensures: empty when there is no witness to rerun; otherwise `-p` with each
-///   package once, then `-E` with a filterset matching, per witness, the binary
-///   its first segment names and the test the rest names when that segment is
-///   an integration target, and a test of its package named as written
-///   otherwise.
+/// trivial.
+fn owner<'workspace>(
+    workspace: &'workspace Workspace,
+    file: &Path,
+) -> Option<&'workspace Member>
+{
+    workspace
+        .members
+        .iter()
+        .filter(|member| file.starts_with(&member.directory))
+        .max_by_key(|member| member.directory.components().count())
+}
+
+/// The tests whose bodies reach an item of `changed` through the `use`
+/// records of `graph`, each as a rerun of the member that holds its file.
+///
+/// # Specification
+/// - requires: `workspace` describes the workspace whose root is `root`.
+/// - ensures: one rerun for each test of [`crate::evidence::Uses::reaching`]
+///   that has an item record in a member: its package is that member; its
+///   `specification` is the changed item that it reaches; a test of an
+///   integration target, recorded as `<package>/<target>::<path>`, is
+///   `<target>::<path>` of that target, and a test of a library or a binary is
+///   its path below its crate.
+/// - provides: a test with no item record, or in no member, gives none.
+/// - panics: none.
+/// - executable: none — the outcome joins the call graph to the members.
+///
+/// # Adequacy
+/// - hypothesis: L3 — a test of a dependent that calls a function that calls a
+///   changed item is selected by package and name, a test of an integration
+///   target by its binary, and a test that only the changed item calls is not.
+/// - witness: `gates::obligations::a_test_that_reaches_a_changed_item_runs`
+///
+/// # Cost
+/// - allocation: the search of [`crate::evidence::Uses::reaching`] and one
+///   rerun for each test that it gives, growth within the records
+#[inline]
+#[must_use]
+pub fn reached(
+    graph: &Graph,
+    workspace: &Workspace,
+    root: &Path,
+    changed: &BTreeSet<String>,
+) -> BTreeSet<Rerun>
+{
+    let mut found = BTreeSet::new();
+    for (test, origin) in graph.uses.reaching(changed.iter().map(ItemPath::from)) {
+        let Some(item) = graph.items.get(test.0)
+        else {
+            continue;
+        };
+        let Some(member) = owner(workspace, &root.join(&item.position.file))
+        else {
+            continue;
+        };
+        let Some((head, rest)) = test.0.split_once("::")
+        else {
+            continue;
+        };
+        let (witness, integration) = match head.split_once('/') {
+            Some((_, target)) => (
+                format!("{target}::{rest}"),
+                IntegrationTarget(member.integration_targets.contains(target)),
+            ),
+            None => (rest.to_owned(), IntegrationTarget(false)),
+        };
+        found.insert(Rerun {
+            package: member.name.clone(),
+            witness,
+            specification: origin.0.to_owned(),
+            integration,
+        });
+    }
+    found
+}
+
+/// The most tests that a selection names one by one. A package with more
+/// reached tests runs whole, so the filterset stays far below the bound of
+/// one argument of a process.
+pub const MOST_LISTED: usize = 512;
+
+/// The `cargo nextest run` arguments that run the report's witnesses and its
+/// reached tests.
+///
+/// # Specification
+/// - ensures: empty when there is no witness to rerun and no reached test;
+///   otherwise `-p` with each package once, then `-E` with a filterset. A
+///   package whose tests the filterset cannot list within [`MOST_LISTED`] runs
+///   whole: while more than [`MOST_LISTED`] tests stand listed, the package
+///   with the most of them runs whole, and the first in name order among
+///   equals. Each other test matches, per test, the binary its first segment
+///   names and the test the rest names when that segment is an integration
+///   target, and a test of its package named as written otherwise.
 ///
 /// # Adequacy
 /// - hypothesis: L3 — the fixture's obligated witness yields one package and
 ///   one filter alternative, naming the binary only once the fixture gains an
-///   integration target of the witness's first segment.
+///   integration target of the witness's first segment. A package with more
+///   reached tests than the bound runs whole, and the others stay listed.
 /// - witness: `gates::obligations::changing_a_named_item_obligates_the_specification`
 /// - witness: `gates::obligations::an_integration_witness_selects_its_target_binary`
+/// - witness: `gates::obligations::a_test_that_reaches_a_changed_item_runs`
+/// - witness: `gates::obligations::a_package_with_more_reached_tests_than_the_bound_runs_whole`
 #[inline]
 #[must_use]
-#[spec(ensures: |ref output| output.is_empty() == report.reruns.is_empty())]
+#[spec(ensures: |ref output| output.is_empty() == (report.reruns.is_empty() && report.reached.is_empty()))]
 pub fn selection(report: &Report) -> Vec<String>
 {
-    if report.reruns.is_empty() {
+    if report.reruns.is_empty() && report.reached.is_empty() {
         return Vec::new();
     }
-    let packages: BTreeSet<&String> = report.reruns.iter().map(|rerun| &rerun.package).collect();
-    let mut arguments = Vec::new();
-    for package in packages {
-        arguments.push("-p".to_owned());
-        arguments.push(package.clone());
-    }
-    let alternatives: BTreeSet<String> = report
-        .reruns
-        .iter()
-        .map(|rerun| match rerun.witness.split_once("::") {
+    let mut listed: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
+    for rerun in report.reruns.iter().chain(&report.reached) {
+        let alternative = match rerun.witness.split_once("::") {
             Some((target, rest)) if rerun.integration.0 => format!(
                 "(package(={}) & binary(={target}) & test(={rest}))",
                 rerun.package
             ),
             _ => format!("(package(={}) & test(={}))", rerun.package, rerun.witness),
+        };
+        listed
+            .entry(rerun.package.as_str())
+            .or_default()
+            .insert(alternative);
+    }
+    let mut whole: BTreeSet<&str> = BTreeSet::new();
+    let mut count: usize = listed.values().map(BTreeSet::len).sum();
+    while count > MOST_LISTED {
+        let Some((&package, tests)) = listed
+            .iter()
+            .filter(|&(package, _)| !whole.contains(package))
+            .max_by(|&(left, left_tests), &(right, right_tests)| {
+                left_tests
+                    .len()
+                    .cmp(&right_tests.len())
+                    .then(right.cmp(left))
+            })
+        else {
+            break;
+        };
+        count = count.saturating_sub(tests.len());
+        whole.insert(package);
+    }
+    let mut arguments = Vec::new();
+    for &package in listed.keys() {
+        arguments.push("-p".to_owned());
+        arguments.push(package.to_owned());
+    }
+    let alternatives: Vec<String> = listed
+        .iter()
+        .flat_map(|(&package, tests)| {
+            if whole.contains(package) {
+                vec![format!("package(={package})")]
+            }
+            else {
+                tests.iter().cloned().collect()
+            }
         })
         .collect();
     arguments.push("-E".to_owned());
-    arguments.push(alternatives.into_iter().collect::<Vec<_>>().join(" | "));
+    arguments.push(alternatives.join(" | "));
     arguments
 }
 
@@ -833,16 +969,18 @@ pub fn selection(report: &Report) -> Vec<String>
 /// # Specification
 /// - ensures: a summary line with the base, the changed-item count and the
 ///   obligation count, then one line per changed item, per obligation with its
-///   standing, and per witness to rerun.
+///   standing, per witness to rerun, and per reached test with the changed item
+///   that it reaches.
 /// - panics: none.
 ///
 /// # Adequacy
 /// - hypothesis: L3 — the replay's printed report names both preconditions as
 ///   open prose obligations on the table.
 /// - witness: `gates::obligations::the_tag_table_replay_lists_both_preconditions`
+/// - witness: `gates::obligations::a_test_that_reaches_a_changed_item_runs`
 #[inline]
 #[must_use]
-#[spec(ensures: |ref output| output.lines().count() == report.changed.len().saturating_add(report.obligations.len()).saturating_add(report.reruns.len()).saturating_add(1_usize))]
+#[spec(ensures: |ref output| output.lines().count() == report.changed.len().saturating_add(report.obligations.len()).saturating_add(report.reruns.len()).saturating_add(report.reached.len()).saturating_add(1_usize))]
 pub fn render_text(report: &Report) -> String
 {
     let mut lines = vec![format!(
@@ -883,6 +1021,12 @@ pub fn render_text(report: &Report) -> String
         format!(
             "witness: {} {} (for {})",
             rerun.package, rerun.witness, rerun.specification
+        )
+    }));
+    lines.extend(report.reached.iter().map(|test| {
+        format!(
+            "reaches: {} {} (from {})",
+            test.package, test.witness, test.specification
         )
     }));
     let mut text = lines.join("\n");
@@ -1333,7 +1477,9 @@ pub fn splice_section(
 ///   level three, the base and the counts, and [`table`]'s rows when prose is
 ///   owed. Then one `<details>` block whose summary states the witnesses rerun
 ///   with specifications enforced, listing them up to [`LISTED_WITNESSES`] with
-///   the count of the rest. The task boxes are the body's, never the comment's.
+///   the count of the rest. With a reached test, one more `<details>` block
+///   lists the reached tests the same way, each with the changed item that it
+///   reaches. The task boxes are the body's, never the comment's.
 /// - panics: none.
 ///
 /// # Adequacy
@@ -1387,6 +1533,36 @@ pub fn render_comment(report: &Report) -> String
         lines.push(format!("- and {rest} more"));
     }
     lines.extend([String::new(), "</details>".to_owned()]);
+    if !report.reached.is_empty() {
+        let tests = if report.reached.len() == 1 {
+            "test reaches"
+        }
+        else {
+            "tests reach"
+        };
+        lines.extend([
+            String::new(),
+            "<details>".to_owned(),
+            format!(
+                "<summary>{} {tests} a changed item through a call — rerun with \
+                 specifications enforced</summary>",
+                report.reached.len()
+            ),
+            String::new(),
+        ]);
+        lines.extend(report.reached.iter().take(LISTED_WITNESSES).map(|test| {
+            format!(
+                "- `{}` `{}` from `{}`",
+                test.package, test.witness, test.specification
+            )
+        }));
+        if let Some(rest) = report.reached.len().checked_sub(LISTED_WITNESSES)
+            && rest > 0_usize
+        {
+            lines.push(format!("- and {rest} more"));
+        }
+        lines.extend([String::new(), "</details>".to_owned()]);
+    }
     let mut text = lines.join("\n");
     text.push('\n');
     text

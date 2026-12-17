@@ -28,6 +28,8 @@ use quenchant_gates::hotpath::Unreported;
 use quenchant_gates::hotpath::Verdict;
 use quenchant_gates::hotpath::hotpath_verdict;
 use quenchant_gates::hotpath::read_report;
+use quenchant_gates::inventory::Member;
+use quenchant_gates::inventory::Workspace;
 use quenchant_gates::obligations::ASSESSED_LABELS;
 use quenchant_gates::obligations::ASSESSMENT_MARKER;
 use quenchant_gates::obligations::ASSESSMENT_TEMPLATE;
@@ -38,9 +40,11 @@ use quenchant_gates::obligations::COMMENT_MARKER;
 use quenchant_gates::obligations::Change;
 use quenchant_gates::obligations::ChangedLines;
 use quenchant_gates::obligations::Discharge;
+use quenchant_gates::obligations::MOST_LISTED;
 use quenchant_gates::obligations::Obligation;
 use quenchant_gates::obligations::Oversized;
 use quenchant_gates::obligations::Report;
+use quenchant_gates::obligations::Rerun;
 use quenchant_gates::obligations::Standing;
 use quenchant_gates::obligations::TABLE_IN_COMMENT;
 use quenchant_gates::obligations::acknowledgements;
@@ -48,14 +52,20 @@ use quenchant_gates::obligations::changed_items;
 use quenchant_gates::obligations::lint_assessment;
 use quenchant_gates::obligations::obligations;
 use quenchant_gates::obligations::open_count;
+use quenchant_gates::obligations::reached;
 use quenchant_gates::obligations::render_body;
 use quenchant_gates::obligations::render_comment;
 use quenchant_gates::obligations::render_section;
+use quenchant_gates::obligations::render_text;
+use quenchant_gates::obligations::selection;
 use quenchant_gates::obligations::splice_section;
 use quenchant_gates::semantic::ColumnNumber;
 use quenchant_gates::semantic::DocText;
+use quenchant_gates::semantic::IntegrationTarget;
 use quenchant_gates::semantic::IssueLabel;
+use quenchant_gates::semantic::ItemPath;
 use quenchant_gates::semantic::LineNumber;
+use quenchant_gates::semantic::PinsToolchain;
 use quenchant_shape::shape::Maybe;
 
 /// One fixture crate in its own Git repository, beside the policy library's
@@ -807,6 +817,7 @@ fn an_acknowledgement_holds_only_at_its_revisions()
         changed: changed.clone(),
         obligations: obligations(&graph, &changed, &edit, &BTreeMap::new()),
         reruns: BTreeSet::new(),
+        reached: BTreeSet::new(),
         assessment: Assessment::NotOwed,
         hotpath: Verdict::NotOwed,
     };
@@ -904,6 +915,7 @@ fn clauses_naming_the_same_items_share_one_pair()
         changed: changed.clone(),
         obligations: owed,
         reruns: BTreeSet::new(),
+        reached: BTreeSet::new(),
         assessment: Assessment::NotOwed,
         hotpath: Verdict::NotOwed,
     };
@@ -1002,6 +1014,7 @@ fn distinct_report<const COUNT: usize>() -> (Graph, BTreeSet<String>, ChangedLin
         changed: changed.clone(),
         obligations: owed,
         reruns: BTreeSet::new(),
+        reached: BTreeSet::new(),
         assessment: Assessment::NotOwed,
         hotpath: Verdict::NotOwed,
     };
@@ -1080,6 +1093,7 @@ fn the_comment_lists_only_the_witnesses()
         changed: changed.clone(),
         obligations: obligations(&graph, &changed, &edit, &BTreeMap::new()),
         reruns: BTreeSet::new(),
+        reached: BTreeSet::new(),
         assessment: Assessment::NotOwed,
         hotpath: Verdict::NotOwed,
     };
@@ -1117,6 +1131,7 @@ fn the_heading_and_the_table_carry_the_verdict()
         changed: changed.clone(),
         obligations: obligations(&graph, &changed, &edit, &BTreeMap::new()),
         reruns: BTreeSet::new(),
+        reached: BTreeSet::new(),
         assessment: Assessment::NotOwed,
         hotpath: Verdict::NotOwed,
     };
@@ -1194,6 +1209,7 @@ fn the_heading_and_the_table_carry_the_verdict()
             boxes: Boxes::Own,
         }],
         reruns: BTreeSet::new(),
+        reached: BTreeSet::new(),
         assessment: Assessment::NotOwed,
         hotpath: Verdict::NotOwed,
     };
@@ -1497,6 +1513,7 @@ fn the_section_replaces_its_own_markers_only()
         changed: changed.clone(),
         obligations: obligations(&graph, &changed, &edit, &BTreeMap::new()),
         reruns: BTreeSet::new(),
+        reached: BTreeSet::new(),
         assessment: Assessment::NotOwed,
         hotpath: Verdict::NotOwed,
     };
@@ -1547,5 +1564,183 @@ fn a_malformed_record_is_an_operational_error()
     assert!(
         matches!(outcome, Err(GateError::Parse { ref message, .. }) if message.contains("`revision`")),
         "a record without its revision is refused, naming the field: {outcome:?}"
+    );
+}
+
+/// A member of a hand-built workspace below `/workspace/crates`.
+///
+/// # Specification
+/// trivial.
+fn member(
+    name: DocText<'_>,
+    integration_targets: &[DocText<'_>],
+) -> Member
+{
+    Member {
+        name: name.0.to_owned(),
+        directory: PathBuf::from(format!("/workspace/crates/{}", name.0)),
+        source_roots: Vec::new(),
+        pins_toolchain: PinsToolchain(false),
+        integration_targets: integration_targets
+            .iter()
+            .map(|target| target.0.to_owned())
+            .collect(),
+    }
+}
+
+/// A recorded item at `path` whose file is `file` below the workspace root.
+///
+/// # Specification
+/// trivial.
+fn recorded(
+    path: DocText<'_>,
+    file: DocText<'_>,
+) -> (String, Item)
+{
+    let mut found = item(path, lines(LineNumber(1), LineNumber(2)), DocText("0"));
+    file.0.clone_into(&mut found.position.file);
+    (path.0.to_owned(), found)
+}
+
+/// The names that a hand-built `use` record lists.
+///
+/// # Specification
+/// trivial.
+fn names(listed: &[ItemPath<'_>]) -> Vec<String>
+{
+    listed.iter().map(|name| name.0.to_owned()).collect()
+}
+
+/// A test of a dependent reaches a function of the changed crate through a
+/// caller, and a test of an integration target reaches it directly: both run.
+/// A test that reaches only a callee of the change, and a test outside each
+/// member, do not.
+#[test]
+fn a_test_that_reaches_a_changed_item_runs()
+{
+    const DESCRIPTOR: &str = "test::types::TestDescAndFn";
+    let mut graph = Graph::default();
+    graph.items.extend([
+        recorded(DocText("core::changed"), DocText("crates/core/src/lib.rs")),
+        recorded(DocText("core::caller"), DocText("crates/core/src/lib.rs")),
+        recorded(
+            DocText("dep::tests::through_a_caller"),
+            DocText("crates/dep/src/lib.rs"),
+        ),
+        recorded(
+            DocText("dep::tests::of_a_callee"),
+            DocText("crates/dep/src/lib.rs"),
+        ),
+        recorded(
+            DocText("dep/flows::end_to_end"),
+            DocText("crates/dep/tests/flows.rs"),
+        ),
+        recorded(DocText("away::tests::outside"), DocText("away/src/lib.rs")),
+    ]);
+    graph
+        .uses
+        .add(ItemPath("core::changed"), &names(&[ItemPath("core::leaf")]));
+    graph.uses.add(
+        ItemPath("core::caller"),
+        &names(&[ItemPath("core::changed")]),
+    );
+    graph.uses.add(
+        ItemPath("dep::tests::through_a_caller"),
+        &names(&[ItemPath(DESCRIPTOR), ItemPath("core::caller")]),
+    );
+    graph.uses.add(
+        ItemPath("dep::tests::of_a_callee"),
+        &names(&[ItemPath(DESCRIPTOR), ItemPath("core::leaf")]),
+    );
+    graph.uses.add(
+        ItemPath("dep/flows::end_to_end"),
+        &names(&[ItemPath(DESCRIPTOR), ItemPath("core::changed")]),
+    );
+    graph.uses.add(
+        ItemPath("away::tests::outside"),
+        &names(&[ItemPath(DESCRIPTOR), ItemPath("core::changed")]),
+    );
+    let workspace = Workspace {
+        root: PathBuf::from("/workspace"),
+        members: vec![
+            member(DocText("core"), &[]),
+            member(DocText("dep"), &[DocText("flows")]),
+        ],
+    };
+    let changed = BTreeSet::from(["core::changed".to_owned()]);
+    let found = reached(&graph, &workspace, Path::new("/workspace"), &changed);
+    assert_eq!(
+        found,
+        BTreeSet::from([
+            Rerun {
+                package: "dep".to_owned(),
+                witness: "flows::end_to_end".to_owned(),
+                specification: "core::changed".to_owned(),
+                integration: IntegrationTarget(true),
+            },
+            Rerun {
+                package: "dep".to_owned(),
+                witness: "tests::through_a_caller".to_owned(),
+                specification: "core::changed".to_owned(),
+                integration: IntegrationTarget(false),
+            },
+        ]),
+        "the tests that reach the change through a call run, by package and by binary"
+    );
+    let report = Report {
+        changed,
+        reached: found,
+        ..Report::default()
+    };
+    assert_eq!(
+        selection(&report),
+        vec![
+            "-p".to_owned(),
+            "dep".to_owned(),
+            "-E".to_owned(),
+            "(package(=dep) & binary(=flows) & test(=end_to_end)) | (package(=dep) & \
+             test(=tests::through_a_caller))"
+                .to_owned(),
+        ],
+        "the selection names each reached test"
+    );
+    assert!(
+        render_text(&report)
+            .contains("\nreaches: dep tests::through_a_caller (from core::changed)\n"),
+        "the console report names each reached test with the change it reaches: {}",
+        render_text(&report)
+    );
+}
+
+/// A package with more reached tests than the selection lists runs whole, and
+/// the tests of the other package stay listed.
+#[test]
+fn a_package_with_more_reached_tests_than_the_bound_runs_whole()
+{
+    let test = |package: &str, name: String| Rerun {
+        package: package.to_owned(),
+        witness: name,
+        specification: "core::changed".to_owned(),
+        integration: IntegrationTarget(false),
+    };
+    let mut found: BTreeSet<Rerun> = (0 ..= MOST_LISTED)
+        .map(|index| test("big", format!("tests::t{index:04}")))
+        .collect();
+    found.insert(test("small", "tests::only".to_owned()));
+    let report = Report {
+        reached: found,
+        ..Report::default()
+    };
+    assert_eq!(
+        selection(&report),
+        vec![
+            "-p".to_owned(),
+            "big".to_owned(),
+            "-p".to_owned(),
+            "small".to_owned(),
+            "-E".to_owned(),
+            "package(=big) | (package(=small) & test(=tests::only))".to_owned(),
+        ],
+        "the package past the bound runs whole"
     );
 }
