@@ -188,6 +188,155 @@ pub struct Graph
     /// The source lines of each prose clause that carries a link, by
     /// specification path and clause key.
     pub prose_clauses: BTreeMap<(String, String), LineSpan>,
+    /// What the body and the signature of each item name, read backwards.
+    pub uses: Uses,
+}
+
+/// The name that the `use` record of a test lists: the descriptor that the
+/// test harness reads.
+const TEST_DESCRIPTOR: &str = "test::types::TestDescAndFn";
+
+/// The place of one path in [`Uses`].
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+#[repr(transparent)]
+struct Slot(usize);
+
+/// The call graph of the records, read backwards: for each name that a `use`
+/// record lists, the items whose body or signature names it, and the items
+/// that are tests.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct Uses
+{
+    /// The slot of each path that a `use` record holds or lists.
+    slots: HashMap<String, Slot>,
+    /// The path of each slot.
+    paths: Vec<String>,
+    /// For each slot, the slots of the items whose `use` record lists it.
+    users: Vec<Vec<Slot>>,
+    /// The slots of the items whose `use` record lists [`TEST_DESCRIPTOR`].
+    tests: BTreeSet<Slot>,
+}
+
+impl Uses
+{
+    /// The slot of `path`, added when the graph has none.
+    ///
+    /// # Specification
+    /// trivial.
+    ///
+    /// # Cost
+    /// - allocation: the path and its entry, growth within the paths of the
+    ///   records
+    fn slot(
+        &mut self,
+        path: ItemPath<'_>,
+    ) -> Slot
+    {
+        if let Some(&slot) = self.slots.get(path.0) {
+            return slot;
+        }
+        let slot = Slot(self.paths.len());
+        self.slots.insert(path.0.to_owned(), slot);
+        self.paths.push(path.0.to_owned());
+        self.users.push(Vec::new());
+        slot
+    }
+
+    /// Record that the body or the signature of `item` names each of `names`.
+    ///
+    /// # Specification
+    /// - ensures: `item` stands among the users of each of `names`, and among
+    ///   the tests when `names` holds [`TEST_DESCRIPTOR`].
+    /// - panics: none.
+    /// - executable: none — the outcome is the change of the graph.
+    ///
+    /// # Adequacy
+    /// - hypothesis: L3 — a test that names a function that names a changed
+    ///   item reaches it, and a test of a separate chain does not.
+    /// - witness: `evidence::tests::a_test_reaches_each_item_its_calls_name`
+    ///
+    /// # Cost
+    /// - allocation: an entry for each name, growth within the records
+    #[inline]
+    pub fn add(
+        &mut self,
+        item: ItemPath<'_>,
+        names: &[String],
+    )
+    {
+        let user = self.slot(item);
+        for name in names {
+            if name == TEST_DESCRIPTOR {
+                self.tests.insert(user);
+            }
+            let used = self.slot(ItemPath::from(name));
+            if let Some(users) = self.users.get_mut(used.0) {
+                users.push(user);
+            }
+        }
+    }
+
+    /// Each test whose body reaches an item of `changed` through the names of
+    /// the records, with the first item of `changed` that it reaches.
+    ///
+    /// # Specification
+    /// - ensures: a test of the records stands in the map exactly when a chain
+    ///   of `use` records leads from it to an item of `changed`; its value is
+    ///   the item of `changed` that a search of the users in the order of
+    ///   `changed` reaches it from first. A test of `changed` reaches itself.
+    /// - panics: none.
+    /// - executable: none — the outcome is a search of the graph.
+    ///
+    /// # Adequacy
+    /// - hypothesis: L3 — a test that names a function that names a changed
+    ///   item reaches it, and a test of a separate chain does not.
+    /// - witness: `evidence::tests::a_test_reaches_each_item_its_calls_name`
+    ///
+    /// # Cost
+    /// - allocation: one mark for each path, and the queue and the map, growth
+    ///   within the paths of the records
+    #[inline]
+    #[must_use]
+    pub fn reaching<'path, Changed>(
+        &self,
+        changed: Changed,
+    ) -> BTreeMap<ItemPath<'_>, ItemPath<'_>>
+    where
+        Changed: IntoIterator<Item = ItemPath<'path>>,
+    {
+        let mut from: Vec<Option<Slot>> = vec![None; self.paths.len()];
+        let mut queue = alloc::collections::VecDeque::new();
+        for path in changed {
+            if let Some(&slot) = self.slots.get(path.0)
+                && let Some(mark) = from.get_mut(slot.0)
+                && mark.is_none()
+            {
+                *mark = Some(slot);
+                queue.push_back(slot);
+            }
+        }
+        while let Some(slot) = queue.pop_front() {
+            let origin = from.get(slot.0).copied().flatten();
+            for &user in self.users.get(slot.0).map_or(&[][..], Vec::as_slice) {
+                if let Some(mark) = from.get_mut(user.0)
+                    && mark.is_none()
+                {
+                    *mark = origin;
+                    queue.push_back(user);
+                }
+            }
+        }
+        self.tests
+            .iter()
+            .filter_map(|&test| {
+                let origin = from.get(test.0).copied().flatten()?;
+                Some((
+                    ItemPath(self.paths.get(test.0)?),
+                    ItemPath(self.paths.get(origin.0)?),
+                ))
+            })
+            .collect()
+    }
 }
 
 /// One link written in a documentation clause.
@@ -340,8 +489,9 @@ fn tail(path: ItemPath<'_>) -> ItemPath<'_>
 /// - ensures: every `item` record of every `.jsonl` file becomes an item, keyed
 ///   by path, the first record of a path winning; its file is made relative to
 ///   `root` when it lies inside it. Every `clause` record yields one executable
-///   edge per name it lists. A `use` record adds nothing: it states what an
-///   item's body and signature name, and no obligation reads that.
+///   edge per name it lists. A `use` record states what an item's body and
+///   signature name, and it goes into the call graph [`Uses`], which the
+///   selection of tests reads and no obligation reads.
 /// - fails: [`GateError::Io`] when the directory or a file cannot be read,
 ///   [`GateError::Parse`] when a line is not a record.
 /// - panics: none.
@@ -365,17 +515,21 @@ pub fn read_records(
     let files = files_with_extension(directory, FileExtension("jsonl"))?;
     let mut graph = Graph::default();
     for read in each_file(&files, |path| records_of(path, root)) {
-        let (items, edges) = read?;
+        let (items, edges, uses) = read?;
         for item in items {
             graph.items.entry(item.path.clone()).or_insert(item);
         }
         graph.edges.extend(edges);
+        for (item, names) in uses {
+            graph.uses.add(ItemPath::from(&item), &names);
+        }
     }
     Ok(graph)
 }
 
-/// The records of one file of the policy library: its items and the
-/// executable edges of its clauses, in the order of its lines.
+/// The records of one file of the policy library: its items, the executable
+/// edges of its clauses and the names of its `use` records, in the order of
+/// its lines.
 ///
 /// # Specification
 /// - ensures: as [`read_records`] for the one file `path`, with each item in
@@ -395,8 +549,8 @@ pub fn read_records(
 /// - witness: `gates::obligations::a_malformed_record_is_an_operational_error`
 ///
 /// # Cost
-/// - allocation: the text of the file, and the items and the edges of its
-///   records, growth within the file
+/// - allocation: the text of the file, and the items, the edges and the names
+///   of its records, growth within the file
 #[cfg_attr(
     dylint_lib = "quenchant_dylints",
     expect(
@@ -407,12 +561,13 @@ pub fn read_records(
 fn records_of(
     path: &Path,
     root: &Path,
-) -> Result<(Vec<Item>, Vec<Edge>), GateError>
+) -> Result<Records, GateError>
 {
     let text = std::fs::read_to_string(path)
         .map_err(|error| GateError::io(path, ErrorMessage::from(&error.to_string())))?;
     let mut items = Vec::new();
     let mut edges = Vec::new();
+    let mut uses = Vec::new();
     for line in text.lines().filter(|line| !line.trim().is_empty()) {
         let record: serde_json::Value = serde_json::from_str(line)
             .map_err(|error| GateError::parse(path, ErrorMessage::from(&error.to_string())))?;
@@ -444,7 +599,26 @@ fn records_of(
                     });
                 }
             },
-            Some("use") => {},
+            Some("use") => {
+                let (Some(item), Some(names)) = (
+                    record.get("item").and_then(serde_json::Value::as_str),
+                    record.get("names").and_then(serde_json::Value::as_array),
+                )
+                else {
+                    return Err(GateError::parse(
+                        path,
+                        "a use record needs `item` and `names`".into(),
+                    ));
+                };
+                uses.push((
+                    item.to_owned(),
+                    names
+                        .iter()
+                        .filter_map(serde_json::Value::as_str)
+                        .map(str::to_owned)
+                        .collect(),
+                ));
+            },
             _ => {
                 return Err(GateError::parse(
                     path,
@@ -453,8 +627,12 @@ fn records_of(
             },
         }
     }
-    Ok((items, edges))
+    Ok((items, edges, uses))
 }
+
+/// The records of one file: its items, the executable edges of its clauses,
+/// and each item of a `use` record with the names that it lists.
+type Records = (Vec<Item>, Vec<Edge>, Vec<(String, Vec<String>)>);
 
 /// The most workers of [`each_file`]. Each worker holds the parse of one file,
 /// so the peak of the memory follows the count of the workers.
@@ -639,6 +817,7 @@ pub fn read_prose(
         ref items,
         ref mut edges,
         ref mut prose_clauses,
+        ..
     } = *graph;
     let lookup = Lookup::new(items);
     let recorded: BTreeSet<String> = items
@@ -1309,6 +1488,48 @@ mod tests
             };
             assert_eq!(looked, scanned, "the item at line {line}");
         }
+    }
+
+    #[test]
+    fn a_test_reaches_each_item_its_calls_name()
+    {
+        let names =
+            |list: &[&str]| -> Vec<String> { list.iter().map(|name| (*name).to_owned()).collect() };
+        let mut uses = Uses::default();
+        uses.add(ItemPath("k::changed"), &names(&["k::leaf"]));
+        uses.add(ItemPath("k::caller"), &names(&["k::changed"]));
+        uses.add(
+            ItemPath("d::tests::through_a_caller"),
+            &names(&[TEST_DESCRIPTOR, "k::caller"]),
+        );
+        uses.add(
+            ItemPath("d::tests::of_a_callee"),
+            &names(&[TEST_DESCRIPTOR, "k::leaf"]),
+        );
+        uses.add(ItemPath("k::other"), &names(&["k::changed_too"]));
+        uses.add(
+            ItemPath("d::tests::direct"),
+            &names(&[TEST_DESCRIPTOR, "k::other", "k::changed"]),
+        );
+        uses.add(ItemPath("k::changed_too"), &names(&[TEST_DESCRIPTOR]));
+        let reached: Vec<(&str, &str)> = uses
+            .reaching([
+                ItemPath("k::changed"),
+                ItemPath("k::changed_too"),
+                ItemPath("k::unrecorded"),
+            ])
+            .into_iter()
+            .map(|(test, origin)| (test.0, origin.0))
+            .collect();
+        assert_eq!(
+            reached,
+            vec![
+                ("d::tests::direct", "k::changed"),
+                ("d::tests::through_a_caller", "k::changed"),
+                ("k::changed_too", "k::changed_too"),
+            ],
+            "a test reaches a changed item through its callers, never through its callees"
+        );
     }
 
     #[test]
